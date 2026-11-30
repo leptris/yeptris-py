@@ -167,21 +167,28 @@ def test_typed_map_keys_keep_the_document_walk():
 
 
 def test_bool_and_null_keys_never_take_the_wire_route():
-    """STRICT accepts bool/null keys and the render would carry them as
-    text; the route declines on those key forms, so the decode keeps
-    the walk's typed keys."""
+    """STRICT rejects non-text map keys per the header contract (the
+    engine fixed it in v0.6.99 — yeptris#1773); the walk keeps typed
+    keys on the lenient route, null included (the #220 sentinel fix)."""
     import ctypes
 
+    import pytest
+
     from yeptris import _ffi as F
+    from yeptris._errors import ParseError
 
     for key_bytes, key in [(b"\xf5", True), (b"\xf4", False), (b"\xf6", None)]:
         data = b"\xa1" + key_bytes + b"\x02"
         st = ctypes.c_int(0)
         doc = F._lib.yeptris_cbor_decode(data, len(data), 1, ctypes.byref(st))
-        assert doc  # strict accepts the item — the wire pattern check is the gate
-        F._lib.yeptris_document_free(doc)
-        # every key form materializes — including null (the #220
+        assert not doc  # strict rejects the item — the header contract
+        if doc:
+            F._lib.yeptris_document_free(doc)
+        # strict raises through the binding; lenient keeps typed keys —
+        # every key form materializes, null included (the #220
         # pending-key sentinel fix; the walk used to drop it)
+        with pytest.raises(ParseError):
+            cbor.load(data, strict=True)
         assert cbor.load(data) == {key: 2}
     # a text key with the same NAME is legitimate CBOR and still loads
     assert cbor.load(b'\xa1\x64true\x01') == {"true": 1}
