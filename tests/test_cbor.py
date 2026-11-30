@@ -153,13 +153,14 @@ def test_typed_map_keys_keep_the_document_walk():
         tree = {k: v}
         assert cbor.dump(tree) == _walk_bytes(tree)
         assert cbor.load(cbor.dump(tree)) == tree
-    # the walk's own verdicts, route-independent (these trees ride the
-    # walk on every engine): the materialization drops a null key and
-    # shifts a negative int key to -6 even though the encoding carries
-    # -7 (a1 26...) — pre-existing walk quirks the route declines past
+    # route-independent verdicts (these trees ride the walk on every
+    # engine): the null KEY loads since the pending-key sentinel fix
+    # (#220 — the walk used to drop the pair); the negative int key
+    # still shifts -7 to -6 even though the encoding carries -7
+    # (a1 26...) — a pre-existing walk quirk the route declines past
     tree = {None: "w"}
     assert cbor.dump(tree) == _walk_bytes(tree)
-    assert cbor.load(cbor.dump(tree)) == {}
+    assert cbor.load(cbor.dump(tree)) == tree
     tree = {-7: [1]}
     assert cbor.dump(tree) == _walk_bytes(tree)
     assert cbor.load(cbor.dump(tree)) == {-6: [1]}
@@ -179,8 +180,9 @@ def test_bool_and_null_keys_never_take_the_wire_route():
         doc = F._lib.yeptris_cbor_decode(data, len(data), 1, ctypes.byref(st))
         assert doc  # strict accepts the item — the wire pattern check is the gate
         F._lib.yeptris_document_free(doc)
-        expected = {} if key is None else {key: 2}
-        assert cbor.load(data) == expected
+        # every key form materializes — including null (the #220
+        # pending-key sentinel fix; the walk used to drop it)
+        assert cbor.load(data) == {key: 2}
     # a text key with the same NAME is legitimate CBOR and still loads
     assert cbor.load(b'\xa1\x64true\x01') == {"true": 1}
 
@@ -277,3 +279,28 @@ def test_cyclic_trees_keep_the_walks_verdict():
     with pytest.raises(F.EmitterError):
         cbor.dump(cmap)
 
+
+class TestNullKeySentinel:
+    """#220: the loader's pending-key slot used `is None` as its
+    "no key pending" sentinel, so a map pair whose KEY is null
+    collided with it — the pair dropped and the map closed empty
+    (`load(bytes.fromhex("a1f601"))` answered `{}`)."""
+
+    def test_issue_repro_null_key_pair(self):
+        # a1 f6 01 — map(1){ null: 1 }
+        assert cbor.load(bytes.fromhex("a1f601")) == {None: 1}
+
+    def test_dump_load_round_trip(self):
+        assert cbor.load(cbor.dump({None: 1})) == {None: 1}
+
+    def test_null_key_alongside_string_and_int_keys(self):
+        value = {None: 1, "s": "x", 3: 3}
+        assert cbor.load(cbor.dump(value)) == value
+
+    def test_null_key_and_null_value(self):
+        # a1 f6 f6 — map(1){ null: null }
+        assert cbor.load(bytes.fromhex("a1f6f6")) == {None: None}
+
+    def test_null_key_in_a_sequence_round_trip(self):
+        items = [{None: 1}, {"a": None}]
+        assert cbor.load_all(cbor.dump_all(items)) == items
