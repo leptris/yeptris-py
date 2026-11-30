@@ -261,3 +261,19 @@ def test_deep_nesting_walks():
     current["leaf"] = 1
     assert cbor.load(cbor.dump(value)) == value
 
+
+def test_cyclic_trees_keep_the_walks_verdict():
+    """The gate's pop bound hands a self-referencing tree to the walk
+    instead of hanging — the walk's depth cap raises EmitterError, the
+    pre-#1770 verdict."""
+    from yeptris import _ffi as F
+
+    cyc = [1]
+    cyc.append(cyc)
+    with pytest.raises(F.EmitterError):
+        cbor.dump(cyc)
+    cmap = {}
+    cmap["self"] = cmap
+    with pytest.raises(F.EmitterError):
+        cbor.dump(cmap)
+
