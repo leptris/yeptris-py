@@ -156,14 +156,14 @@ def test_typed_map_keys_keep_the_document_walk():
     # route-independent verdicts (these trees ride the walk on every
     # engine): the null KEY loads since the pending-key sentinel fix
     # (#220 — the walk used to drop the pair); the negative int key
-    # still shifts -7 to -6 even though the encoding carries -7
-    # (a1 26...) — a pre-existing walk quirk the route declines past
+    # the engine decodes the nint key exactly (fixed upstream in v0.6.99)
+    # (a1 26...) — the nint key decodes exactly (fixed upstream in v0.6.99)
     tree = {None: "w"}
     assert cbor.dump(tree) == _walk_bytes(tree)
     assert cbor.load(cbor.dump(tree)) == tree
     tree = {-7: [1]}
     assert cbor.dump(tree) == _walk_bytes(tree)
-    assert cbor.load(cbor.dump(tree)) == {-6: [1]}
+    assert cbor.load(cbor.dump(tree)) == {-7: [1]}
 
 
 def test_bool_and_null_keys_never_take_the_wire_route():
