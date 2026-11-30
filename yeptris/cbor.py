@@ -91,6 +91,15 @@ def _all_text_keys(value) -> bool:
     return True
 
 
+def _wire_text_key(raw: bytes) -> bool:
+    """True when a decoded render carries a bool/null KEY as text —
+    the json wire cannot type keys, so those trees keep the document
+    walk (the single face's gate, shared with the sequence face: a
+    null key rendered as "null" and re-scanned would come back as the
+    TEXT key 'null', the coercion the route exists to prevent)."""
+    return b'"true":' in raw or b'"false":' in raw or b'"null":' in raw
+
+
 def _json_item(data):
     """The wire route for one data item: STRICT decode (the minimal-
     length + text-key profile — exactly the trees the json round-trip
@@ -115,7 +124,7 @@ def _json_item(data):
         raw = F.read_owned(out, length.value)
     finally:
         F._lib.yeptris_document_free(doc)
-    if b'"true":' in raw or b'"false":' in raw or b'"null":' in raw:
+    if _wire_text_key(raw):
         return _FALLBACK  # a bool/null key rides the wire as text — the walk types it
     try:
         return _json.loads(raw)
@@ -179,11 +188,18 @@ def load_all(data, strict: bool = False) -> list:
                 length = F._sz(0)
                 out = F._lib.yeptris_serialize_json_ex(item, ctypes.byref(length), 1)
                 if out:
-                    try:
-                        items.append(_json.loads(F.read_owned(out, length.value)))
-                        return 0
-                    except (ValueError, RecursionError):
-                        pass  # bare inf/nan wire: ride the walk
+                    raw = F.read_owned(out, length.value)
+                    # the single face's typed-key gate, on the sequence
+                    # face too: a bool/null key rides the render as
+                    # text and json.loads would answer the TEXT key
+                    # ('null' — py#220's sequence face); those items
+                    # keep the walk
+                    if not _wire_text_key(raw):
+                        try:
+                            items.append(_json.loads(raw))
+                            return 0
+                        except (ValueError, RecursionError):
+                            pass  # bare inf/nan wire: ride the walk
             items.append(_yaml_item(item))
         except Exception as e:  # noqa: BLE001 — aborts the C iteration
             pending.append(e)
