@@ -24,6 +24,13 @@ _RECORD = F._RECORD
 _BOOL_TRUE = {"yes", "true", "on"}
 _BOOL_FALSE = {"no", "false", "off"}
 
+# The "no key pending" sentinel for the collection walks: None is a
+# LEGITIMATE key (a null scalar in the key slot — YAML `~: 1`, or the
+# CBOR `a1f601` pair), so the walks must never test `is None` against
+# the pending-key slot (issue #220: the collision dropped the pair and
+# the map closed empty).
+_NO_KEY = object()
+
 _INT_DEC = re.compile(r"^[-+]?(0|[1-9][0-9_]*)$")
 _INT_HEX = re.compile(r"^[-+]?0x[0-9a-fA-F_]+$")
 _INT_OCT = re.compile(r"^[-+]?0[0-7_]+$")
@@ -364,7 +371,7 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
     try:
         docs: list = []
         stack: list = []
-        pending_key: list = [None]
+        pending_key: list = [_NO_KEY]
         pending_tag: list = [None]
         anchors: dict = {}
         merge_targets: dict = {}
@@ -401,11 +408,11 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
                         parent.append(v)
                 elif pt is set:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = v
                         pending_tag[-1] = tag
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         # PyYAML's construct_yaml_set builds the full
                         # mapping then updates the set with its KEYS —
                         # the values are constructed and discarded
@@ -423,11 +430,11 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
                                     "unhashable key %r" % (key,)) from None
                 else:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = v
                         pending_tag[-1] = tag
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         if key == "<<" and pending_tag[-1] == F.TAG_MERGE:
                             if type(v) in (dict, list) and not v:
                                 merge_targets[id(v)] = parent
@@ -535,7 +542,7 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
                     _place(fresh, F.TAG_STR)
                 stack.append(fresh)
                 modes.append("omap_member" if parent_is_omap else mode)
-                pending_key.append(None)
+                pending_key.append(_NO_KEY)
                 pending_tag.append(None)
             elif kind == _V_CLOSE:
                 key_tag = pending_tag[-1]  # the last key this frame placed
@@ -610,7 +617,7 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
 
     docs: list = []
     stack: list = []
-    pending_key: list = [None]   # key awaiting its value, per open map
+    pending_key: list = [_NO_KEY]  # key awaiting its value, per open map
     pending_tag: list = [None]   # the key's tag_id (merge is tag-driven)
     anchors: dict = {}
     merge_targets: dict = {}     # id(fresh container) -> dict to merge into
@@ -647,11 +654,11 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
                     parent.append(v)
                 elif ptype is set:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = v
                         pending_tag[-1] = tag_id
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         # the set gets the KEYS (construct_yaml_set's
                         # data.update(mapping) discards the values)
                         if key == "<<" and pending_tag[-1] == F.TAG_MERGE:
@@ -669,11 +676,11 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
                                     rec[4], rec[5]) from None
                 else:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = v
                         pending_tag[-1] = tag_id
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         # the merge decision is the KEY's resolver tag
                         # (a quoted '<<' is a literal key) — the value's
                         # tag_id said nothing about merging, which is
@@ -733,11 +740,11 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
                     parent.append(fresh)
                 elif ptype is set:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = fresh
                         pending_tag[-1] = F.TAG_STR
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         if key == "<<" and pending_tag[-1] == F.TAG_MERGE and not fresh:
                             merge_targets[id(fresh)] = parent
                         else:
@@ -750,11 +757,11 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
                                     rec[4], rec[5]) from None
                 else:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = fresh
                         pending_tag[-1] = F.TAG_STR
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         if key == "<<" and pending_tag[-1] == F.TAG_MERGE and not fresh:
                             merge_targets[id(fresh)] = parent
                         else:
@@ -764,7 +771,7 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
             stack.append(fresh)
             modes.append("omap_member" if parent_is_omap else mode)
             mmarks.append((rec[4], rec[5]))
-            pending_key.append(None)
+            pending_key.append(_NO_KEY)
             pending_tag.append(None)
         elif etype == F.MAPPING_END or etype == F.SEQUENCE_END:
             key_tag = pending_tag[-1]  # the last key this frame placed
@@ -841,11 +848,11 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
                         parent.append(v)
                 elif ptype is set:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = v
                         pending_tag[-1] = F.TAG_STR
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         if key == "<<" and pending_tag[-1] == F.TAG_MERGE:
                             _merge(parent, v, rec[4], rec[5], keys_only=True)
                         else:
@@ -858,11 +865,11 @@ def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
                                     rec[4], rec[5]) from None
                 else:
                     key = pending_key[-1]
-                    if key is None:
+                    if key is _NO_KEY:
                         pending_key[-1] = v
                         pending_tag[-1] = F.TAG_STR
                     else:
-                        pending_key[-1] = None
+                        pending_key[-1] = _NO_KEY
                         if key == "<<" and pending_tag[-1] == F.TAG_MERGE:
                             _merge(parent, v, rec[4], rec[5])
                         else:
