@@ -156,32 +156,39 @@ def test_typed_map_keys_keep_the_document_walk():
     # route-independent verdicts (these trees ride the walk on every
     # engine): the null KEY loads since the pending-key sentinel fix
     # (#220 — the walk used to drop the pair); the negative int key
-    # still shifts -7 to -6 even though the encoding carries -7
-    # (a1 26...) — a pre-existing walk quirk the route declines past
+    # the engine decodes the nint key exactly (fixed upstream in v0.6.99)
+    # (a1 26...) — the nint key decodes exactly (fixed upstream in v0.6.99)
     tree = {None: "w"}
     assert cbor.dump(tree) == _walk_bytes(tree)
     assert cbor.load(cbor.dump(tree)) == tree
     tree = {-7: [1]}
     assert cbor.dump(tree) == _walk_bytes(tree)
-    assert cbor.load(cbor.dump(tree)) == {-6: [1]}
+    assert cbor.load(cbor.dump(tree)) == {-7: [1]}
 
 
 def test_bool_and_null_keys_never_take_the_wire_route():
-    """STRICT accepts bool/null keys and the render would carry them as
-    text; the route declines on those key forms, so the decode keeps
-    the walk's typed keys."""
+    """STRICT rejects non-text map keys per the header contract (the
+    engine fixed it in v0.6.99 — yeptris#1773); the walk keeps typed
+    keys on the lenient route, null included (the #220 sentinel fix)."""
     import ctypes
 
+    import pytest
+
     from yeptris import _ffi as F
+    from yeptris._errors import ParseError
 
     for key_bytes, key in [(b"\xf5", True), (b"\xf4", False), (b"\xf6", None)]:
         data = b"\xa1" + key_bytes + b"\x02"
         st = ctypes.c_int(0)
         doc = F._lib.yeptris_cbor_decode(data, len(data), 1, ctypes.byref(st))
-        assert doc  # strict accepts the item — the wire pattern check is the gate
-        F._lib.yeptris_document_free(doc)
-        # every key form materializes — including null (the #220
+        assert not doc  # strict rejects the item — the header contract
+        if doc:
+            F._lib.yeptris_document_free(doc)
+        # strict raises through the binding; lenient keeps typed keys —
+        # every key form materializes, null included (the #220
         # pending-key sentinel fix; the walk used to drop it)
+        with pytest.raises(ParseError):
+            cbor.load(data, strict=True)
         assert cbor.load(data) == {key: 2}
     # a text key with the same NAME is legitimate CBOR and still loads
     assert cbor.load(b'\xa1\x64true\x01') == {"true": 1}
