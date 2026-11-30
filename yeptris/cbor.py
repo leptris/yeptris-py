@@ -65,12 +65,20 @@ def _all_text_keys(value) -> bool:
     first non-str key); the walk itself touches containers only.
     (str subclasses pass the join and ride the route — the walk
     rejects them; the json dumps route has always accepted the same
-    class of extra inputs, yeptris-py#145.)"""
+    class of extra inputs, yeptris-py#145.)
+    The pop bound is the cycle guard: a self-referencing container
+    never drains the stack, and the walk owns its verdict (the depth
+    cap's EmitterError) — a legitimate tree pops each value once, so
+    the bound is orders of magnitude past anything real."""
     stack = [value]
     pop = stack.pop
     push = stack.extend
+    budget = 1_000_000
     while stack:
         v = pop()
+        budget -= 1
+        if budget < 0:
+            return False  # a cyclic tree: the walk's depth cap owns it
         t = type(v)
         if t is dict:
             try:
