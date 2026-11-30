@@ -304,3 +304,10 @@ class TestNullKeySentinel:
     def test_null_key_in_a_sequence_round_trip(self):
         items = [{None: 1}, {"a": None}]
         assert cbor.load_all(cbor.dump_all(items)) == items
+
+    def test_typed_keys_in_a_sequence_keep_the_walk(self):
+        """The sequence wire route carries the single face's gate: a
+        bool/null key rides the render as text ('null') — those items
+        must keep the walk's typed keys, not coerce."""
+        items = [{None: 1}, {True: 2}, {False: 3}, {"s": "x"}]
+        assert cbor.load_all(cbor.dump_all(items)) == items
