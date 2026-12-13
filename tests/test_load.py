@@ -356,3 +356,68 @@ def test_columns_walk_collection_tag_vintages():
         assert yeptris._loader.load_all_columns(text)[0] == {"a", "b"}
     else:
         assert yeptris._loader.load_all_columns(text)[0] == {"a": None, "b": None}
+
+
+class TestScalarPairStep:
+    """#234: the columnar walk places a str key and a SCALAR value in
+    one step, with the date / big-int reshapes' reject gates inlined
+    and an all-ASCII arena sliced as str. These are that step's arms,
+    pinned on the values they carried before the walk was rewritten
+    (a differential oracle over 1,890 corpus inputs x 12 entry points
+    held them identical)."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("!!binary a2V5: 1", {b"key": 1}),
+        ("!!binary a2V5: 1.5", {b"key": 1.5}),
+        ("!!binary a2V5:", {b"key": None}),
+        ("!!binary a2V5: yes", {b"key": True}),
+        # the str:str step reads the KEY's tag nowhere (as before): the
+        # key stays its text there, where a non-str value decodes it
+        ("!!binary a2V5: str", {"a2V5": "str"}),
+        ("2020-01-02: 5", {dt.date(2020, 1, 2): 5}),
+        ("12345678901234567890123: 7", {12345678901234567890123: 7}),
+        ("a: yes\nb: 2", {"a": True, "b": 2}),
+        ("a: n\nb: 2", {"a": "n", "b": 2}),
+        ("a: oN\nb: 2", {"a": True, "b": 2}),
+        ("a:\nb: 1", {"a": None, "b": 1}),
+        ("a: 1.5\nb: 2", {"a": 1.5, "b": 2}),
+        ("a: .inf\nb: 2", {"a": math.inf, "b": 2}),
+        ("a: 1:30.5\nb: 2", {"a": 90.5, "b": 2}),
+        ("a: 2020-01-02 03:04:05\nb: 1", {"a": dt.datetime(2020, 1, 2, 3, 4, 5), "b": 1}),
+        ("a: !!timestamp x\nb: 1", {"a": "x", "b": 1}),
+        ("a: 0x1F\nb: 2", {"a": 31, "b": 2}),
+        ("a: 007\nb: 2", {"a": 7, "b": 2}),
+        ("a: -5\nb: 2", {"a": -5, "b": 2}),
+        ("a: !!int 1.5\nb: 2", {"a": "1.5", "b": 2}),
+        ("a: !!binary aGk=\nb: 2", {"a": b"hi", "b": 2}),
+        # a non-ASCII arena: the byte window is a superset gate, the
+        # conversion layer re-checks in characters
+        ("x: ٢٠٢٠-١-٢T03:04:05.123456+01:00\ny: 2",
+         {"x": "٢٠٢٠-١-٢T03:04:05.123456+01:00", "y": 2}),
+        ("a: " + "é" * 30 + "\nb: 2", {"a": "é" * 30, "b": 2}),
+    ])
+    def test_value_arms(self, text, expected):
+        assert yeptris.load(text) == expected
+        assert yeptris.load(text.encode("utf-8")) == expected
+
+    @pytest.mark.parametrize("text, expected", [
+        ("a: 2020-01-02\nb: 1", {"a": dt.date(2020, 1, 2), "b": 1}),
+        ("a: 12345678901234567890123\nb: 1", {"a": 12345678901234567890123, "b": 1}),
+        ("a: 007\nb: 1", {"a": 7, "b": 1}),
+        ("a: 0x8\nb: 1", {"a": 8, "b": 1}),
+        ("a:\nb: 1", {"a": None, "b": 1}),
+        ("a: " + "é" * 60 + "\n", {"a": "é" * 60}),
+        ("x: ٢٠٢٠-١-٢T03:04:05.123456+01:00\ny: 2",
+         {"x": "٢٠٢٠-١-٢T03:04:05.123456+01:00", "y": 2}),
+    ])
+    def test_record_walk_arms(self, text, expected):
+        # the marked record walk (yaml.safe_load) inlines the same arms
+        assert pyml.safe_load(text) == expected
+
+    @pytest.mark.parametrize("text, message", [
+        ("<<: 1", "expected a mapping or list of mappings"),
+        ("<<: [1]\nb: 2", "expected a mapping for merging"),
+    ])
+    def test_merge_key_leaves_the_fast_step(self, text, message):
+        with pytest.raises(ConstructorError, match=message):
+            yeptris.load(text)
