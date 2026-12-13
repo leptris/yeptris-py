@@ -17,7 +17,9 @@ machinery and the fast paths exist for the default conversions.
 
 from __future__ import annotations
 
+import ctypes
 import json as _stdlib_json
+import re
 import struct
 from json import JSONDecodeError  # noqa: F401 — the surface's error type
 
@@ -174,51 +176,265 @@ def engine() -> str:
 
 __all__ = ["loads", "dumps", "dump", "engine", "JSONDecodeError"]
 
+# --- dumps: the wire-is-canonical economy (#234) --------------------------
+# This face has no C extension, and the only C-speed walker of a host
+# tree ctypes can reach is CPython's own JSON encoder: the stdlib wire
+# IS this route's floor (the encode alone times at json.dumps, within
+# a few percent either way). What the route removes is everything the
+# old one did after it -- the engine round trip (parse + serialize +
+# two copies), a quarter to a third of the old dump. Whenever the wire
+# carries no float and the engine accepts it, the canonical writer
+# would hand back exactly these bytes.
+#
+# The gate never lets a differing byte through:
+#   * floats are the ONE class whose canonical spelling can differ
+#     from CPython's repr (#651: 1e-05 -> 0.00001, 1e+15, 1e+23). The
+#     engine's strict tape classifies every number token itself
+#     (YEP_T_FLOAT), so a string that merely looks numeric ("1.0")
+#     never forces the detour; on small wires three member tests settle
+#     the common case first and only what they flag reaches the tape.
+#   * whatever the engine's parse refuses -- nesting past its bound, a
+#     simple key past 1024 characters, a lone surrogate -- takes the
+#     engine route, which owns that behaviour (there the entry walk's
+#     bytes are its own).
+#   * the bytes are TRUSTED, then VERIFIED: _probe_canonical proves on
+#     the loaded engine, once per process, that the canonical writer
+#     emits the stdlib wire for every non-float class. A mismatch (an
+#     engine with another escape table) disables the fast path: the
+#     bytes stay the engine's.
+# Past this point the ctypes-only design has no lever left: the gate
+# costs 12-24% of an encode on the audit's 142 B-2.3 MB documents, and
+# beating json.dumps itself means replacing its encoder -- a C
+# extension.
+
+# One encoder per padding, built once: json.dumps constructs a
+# JSONEncoder per call (a fifth of a small document's whole encode)
+_WIRE_COMPACT = _stdlib_json.JSONEncoder(
+    separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+_WIRE_SPACED = _stdlib_json.JSONEncoder(
+    separators=(", ", ": "), ensure_ascii=False, allow_nan=False)
+
+# YEP_T_FLOAT (tape.h)
+_TAPE_FLOAT = b"\x05"
+
+# Below this wire size the tape's fixed cost beats its per-byte work,
+# so three member tests settle the common case first (the crossover
+# against the tape measured at ~0.5 KB on CPython 3.10). What they
+# flag goes to the tape for the exact verdict; the key bound and the
+# depth bound cannot be reached by a wire this short at all -- every
+# nesting level and every literal spends two of its characters.
+_SMALL_WIRE = 512
+
+# Every float CPython's repr emits has a fraction or a signed exponent
+# -- ddd.ddd, ddd.ddde+-xx, de+-xx -- and an integer has neither. The
+# same shapes inside a string literal ("1.0", "e-mail") are false
+# positives: they only send the document on to the tape. repr always
+# spells the exponent marker in lower case.
+_RX_FRACTION = re.compile(r"[.][0-9]")
+
+# A simple key past the engine's 1024-character bound (quotes
+# included) is the ONE other wire its parse refuses -- the route then
+# falls to the entry walk, whose bytes are its own. In a wire without
+# escapes every quote delimits a literal, and any literal of
+# 2 * _WINDOW - 1 characters contains an aligned _WINDOW run holding
+# no quote at all: the scan below costs one find() per window.
+_WINDOW = 512
+_KEY_SPAN = 1024
+
+# The lenient tape settles the key bound's verdict on ASCII input only
+# (non-ASCII takes the strict route), so a non-ASCII wire is read
+# through an ASCII shadow: every byte count and the whole structure
+# are kept, and the verdict is the same one or a stricter one (keys
+# are then measured in bytes).
+_SHADOW = bytes(range(128)) + b"x" * 128
+
+# The probe corpus: one sample per class whose canonical spelling
+# could ever drift from the stdlib wire -- structure and the literal
+# words, integers through and beyond int64, every escape CPython emits
+# plus DEL (raw), non-ASCII (raw UTF-8, combining, astral), and the
+# separator characters inside keys and strings.
+_PROBE = (
+    {"a": [0, 1, -2, True, False, None], "b": {"c": {}}, "d": [], "e": ""},
+    {"a": [1, {"b": [2, {"c": {"d": [True, None, "x"]}}]}]},
+    [9223372036854775807, -9223372036854775808, 9223372036854775808,
+     -(10 ** 40), 10 ** 40],
+    ["\"", "\\", "\n", "\r", "\t", "\b", "\f", "\x00", "\x01", "\x1f", "\x7f"],
+    ["\u00e9", "\U0001F600", "\u2028", "\u2029", "\u0085", "\ufeff", "e\u0301", "\u4e2d\u6587"],
+    {"k: v, w": "a:b", "[x]": "{y}", "": 0, "\\/": "/"},
+)
+
+
 def dumps(obj, *, compact: bool = True) -> str:
     """Serialize a plain Python value as strict JSON (yeptris-py#138).
 
     Parity with the Ruby binding's ``Yeptris::JSON.dump``: the value
     reaches the C JSON writer as a document. ``compact`` (the default)
     matches Ruby's serialize_json_compact and stdlib json.dumps
-    spacing; ``compact=False`` is the document writer's indented form.
-    Returns ``str`` without the writer's trailing newline.
+    spacing; ``compact=False`` is the writer's padded form (``", "``
+    between members, ``": "`` after keys -- stdlib json.dumps' own
+    separators). Returns ``str`` without the writer's trailing newline.
 
     Only the JSON data model is encodable (dict/list/str/int/float/
     bool/None) -- exactly what :func:`loads` produces.
 
-    The fast route (yeptris-py#145): the stdlib C encoder produces the
-    wire form in one pass (~1.4ms/185KB where the Python entry walk
-    cost 12ms), the engine re-parses it and the canonical writer emits
-    the contract bytes (#141 quoting, #651 floats). Every case the
-    route cannot represent byte-compatibly -- sets, datetimes, NaN/
-    Infinity, ints beyond the JSON parser's range -- RAISES on the
-    stdlib stage or fails the parse, and the route falls back to the
-    entry-building walk, preserving the exact legacy behavior.
+    The route (yeptris-py#145, #234): the stdlib C encoder produces the
+    wire in one pass; when that wire already IS the canonical text (no
+    float, engine-acceptable -- the economy note at the encoders), it
+    is the answer. Otherwise the engine re-parses it and the canonical
+    writer emits the contract bytes (#141 quoting, #651 floats). Every
+    case the route cannot represent -- sets, datetimes, NaN/Infinity,
+    nesting past the engine's bound -- RAISES on the stdlib stage or
+    fails the parse, and the route falls back to the entry-building
+    walk, preserving the exact legacy behavior.
     """
     if F.JSON_SERIALIZE_AVAILABLE:
-        import ctypes
-
         try:
-            wire = _stdlib_json.dumps(
-                obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-            ).encode("utf-8")
-            doc = F._lib.yeptris_parse_json(wire, len(wire), None)
-            if doc:
-                try:
-                    length = F._sz(0)
-                    buf = F._lib.yeptris_serialize_json_ex(
-                        doc, ctypes.byref(length), 1 if compact else 0
-                    )
-                    if buf:
-                        out = F.read_owned(buf, length.value)
-                        if out.endswith(b"\n"):
-                            out = out[:-1]
-                        return out.decode("utf-8")
-                finally:
-                    F._lib.yeptris_document_free(doc)
-        except (TypeError, ValueError, F.YeptrisError, AttributeError):
-            pass  # fall through to the entry walk
+            wire = (_WIRE_COMPACT if compact else _WIRE_SPACED).encode(obj)
+        except (TypeError, ValueError):
+            wire = None  # the entry walk owns the unsupported cases
+        if wire is not None:
+            if _wire_is_canonical(wire):
+                return wire
+            try:
+                out = _engine_json(wire.encode("utf-8"), compact)
+            except (ValueError, F.YeptrisError, AttributeError):
+                out = None  # unencodable / refused: the entry walk decides
+            if out is not None:
+                return out
     return _walk_dumps(obj, compact)
+
+
+def _engine_json(wire: bytes, compact: bool):
+    """The engine round trip: wire text in, the canonical JSON text
+    out (the writer's trailing newline removed) -- None whenever the
+    engine refuses it, which leaves the decision to the caller."""
+    doc = F._lib.yeptris_parse_json(wire, len(wire), None)
+    if not doc:
+        return None
+    try:
+        length = F._sz(0)
+        buf = F._lib.yeptris_serialize_json_ex(
+            doc, ctypes.byref(length), 1 if compact else 0)
+        out = F.read_owned(buf, length.value) if buf else None
+    finally:
+        F._lib.yeptris_document_free(doc)
+    if out is None:
+        return None
+    return out[:-1].decode("utf-8") if out.endswith(b"\n") else out.decode("utf-8")
+
+
+# None = not probed yet; a per-process verdict on the LOADED engine
+_canonical = None
+
+
+def _probe_canonical() -> bool:
+    """Once per process: the canonical writer must emit exactly the
+    stdlib wire, both paddings, for every non-float class. False
+    disables the fast path -- the bytes then stay the engine's."""
+    for compact, encoder in ((True, _WIRE_COMPACT), (False, _WIRE_SPACED)):
+        for value in _PROBE:
+            wire = encoder.encode(value)
+            try:
+                if _engine_json(wire.encode("utf-8"), compact) != wire:
+                    return False
+            except (F.YeptrisError, AttributeError, ValueError):
+                return False
+    return True
+
+
+def _has_float(data: bytes) -> bool:
+    """The strict tape's own classification: a FLOAT record is exactly
+    a number token with a fraction or an exponent -- in a stdlib wire,
+    exactly a Python float. A wire the tape refuses (nesting past its
+    bound) reads as float-bearing: it is not this route's to answer."""
+    lib = F._lib
+    tape = F._JsonTape()
+    if (lib.yeptris_parse_json_tape(data, len(data), ctypes.byref(tape)) != F.OK
+            or lib.yeptris_tape_columns(ctypes.byref(tape)) != 0):
+        lib.yeptris_tape_free(ctypes.byref(tape))
+        return True
+    try:
+        # the kind column may be materialized lazily from the records:
+        # yeptris_tape_columns is the contract's one precondition
+        return _TAPE_FLOAT in ctypes.string_at(tape.kinds, tape.count)
+    finally:
+        lib.yeptris_tape_free(ctypes.byref(tape))
+
+
+def _refused_key(data: bytes) -> bool:
+    """A simple key the engine's parse refuses? Precondition: no escape
+    in ``data``, so every quote delimits one literal."""
+    find = data.find
+    n = len(data)
+    w = 0
+    edge = 0     # the quotes before `edge` number `parity`, modulo 2
+    parity = 0
+    while w < n:
+        if find(b'"', w, w + _WINDOW) >= 0:
+            w += _WINDOW
+            continue
+        # a quote-free run. It lies inside one literal only when the
+        # quote before it OPENED one (an odd quote): a run of bare
+        # structure between two literals -- a long numeric array -- is
+        # quote-free too. The count walks each byte once at most.
+        close = find(b'"', w + _WINDOW)
+        opening = data.rfind(b'"', 0, w)
+        if opening >= 0:
+            parity ^= data.count(b'"', edge, opening + 1) & 1
+            edge = opening + 1
+        if parity:
+            if close < 0:
+                return True  # a literal that never closes: the route decides
+            if close - opening >= _KEY_SPAN and data[close + 1:close + 2] == b":":
+                return True
+        if close < 0:
+            break
+        w = (close + _WINDOW) // _WINDOW * _WINDOW  # past the run
+    return False
+
+
+def _engine_accepts(data: bytes) -> bool:
+    """The lenient tape's verdict: the strict walk's structural checks
+    plus the simple-key bound's own."""
+    if not data.isascii():
+        data = data.translate(_SHADOW)
+    lib = F._lib
+    tape = F._JsonTape()
+    st = lib.yeptris_parse_json_tape_lenient(data, len(data), ctypes.byref(tape))
+    lib.yeptris_tape_free(ctypes.byref(tape))
+    return st == F.OK
+
+
+def _wire_is_canonical(wire: str) -> bool:
+    """True when the engine's route would hand back this exact text."""
+    global _canonical
+    if _canonical is None:
+        _canonical = _probe_canonical()
+    if not _canonical:
+        return False
+    small = len(wire) <= _SMALL_WIRE
+    if small:
+        if not wire.isascii():
+            try:
+                wire.encode("utf-8")  # a lone surrogate is not text
+            except UnicodeEncodeError:
+                return False
+        if not ("." in wire and _RX_FRACTION.search(wire)
+                or "e-" in wire or "e+" in wire):
+            return True
+    if not F.TAPE_AVAILABLE:
+        return False  # no exact float oracle: the engine route decides
+    try:
+        data = wire.encode("utf-8")
+    except UnicodeEncodeError:
+        return False  # a lone surrogate: the entry walk raises it
+    if not small:
+        if b"\\" not in data:
+            if _refused_key(data):
+                return False
+        elif not _engine_accepts(data):
+            return False
+    return not _has_float(data)
 
 
 def _walk_dumps(obj, compact: bool) -> str:
@@ -230,7 +446,6 @@ def _walk_dumps(obj, compact: bool) -> str:
         if compact:
             return _stdlib_json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
         return _stdlib_json.dumps(obj, indent=2, ensure_ascii=False)
-    import ctypes
 
     from . import _dumper
     # every str rides double-quoted (the Ruby dump's law): a quoted

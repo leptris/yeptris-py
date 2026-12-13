@@ -13,6 +13,7 @@ import math
 
 import pytest
 
+from yeptris import _ffi as F
 from yeptris import json as yjson
 
 VALID = [
@@ -150,3 +151,130 @@ class TestDumps:
         assert yjson.dumps(1.5) == "1.5"
         assert yjson.dumps(True) == "true"
         assert yjson.dumps(None) == "null"
+
+
+def _nest(depth):
+    value = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+class TestDumpsRoute:
+    """The wire-is-canonical economy (#234). The contract is BYTES:
+    whichever route answers -- the stdlib wire, the engine round trip,
+    the entry walk -- the text is the engine's own."""
+
+    # every class the gate decides on, on BOTH of its paths (the member
+    # tests under _SMALL_WIRE, the engine's tape above it)
+    DOCS = [
+        None, True, 0, -7, 2 ** 63, 10 ** 40, "", "x", "1.0", "1e5", "e-mail", 'a"b\\c\nd',
+        "café \U0001F600", "\x00\x1f\x7f", [], {}, [1, [2, {"3": [None, False]}]],
+        {"k: v, w": "a:b", "[x]": "{y}", "": 0},
+        {"version": "1.0", "items": [{"a": 1, "b": "x" * 40} for _ in range(40)]},
+        {"é" * 300: ["\U0001F600" * 200, {"note": 'multi\nline "quoted" text'}]},
+        [1.5, 1e-05, 1e15, 1e23, {"f": 2.0, "g": [0.1]}],
+        {"pad": "x" * 600, "f": 1.5},
+        {"pad": "x" * 600, "v": [1e+16]},
+        {"é" * 600: 1},  # past 1024 bytes, within 1024 characters
+        {"k" * 1022: 1}, {"k" * 1023: 1}, {"k" * 5000: "v" * 9000},
+        {"a\\" * 600: 1},  # a long key whose wire carries escapes
+        {"x" * 20000: "a long value under a short key"},
+        {10 ** 1100: 1},  # past the key bound AND the int64 range
+    ]
+
+    @pytest.mark.parametrize("compact", [True, False])
+    def test_bytes_are_the_engine_route(self, compact):
+        encoder = yjson._WIRE_COMPACT if compact else yjson._WIRE_SPACED
+        for value in self.DOCS:
+            want = yjson._engine_json(encoder.encode(value).encode("utf-8"), compact)
+            if want is None:  # the engine refused the wire: the walk's bytes
+                want = yjson._walk_dumps(value, compact)
+            assert yjson.dumps(value, compact=compact) == want, repr(value)[:60]
+
+    def test_floats_take_the_engine_route(self):
+        # #651: the canonical float printer is not CPython's repr
+        assert yjson.dumps([1e-05, 1e15, 1e23]) == "[0.00001,1e+15,9.999999999999999e+22]"
+        pad = "x" * 600
+        assert yjson.dumps({"pad": pad, "f": 1e-05}) == '{"pad":"%s","f":0.00001}' % pad
+
+    def test_numeric_looking_strings_do_not(self):
+        # the tape classifies number TOKENS: "1.0" inside a string is a string
+        small = yjson._WIRE_COMPACT.encode({"version": "1.0", "who": "e-mail: x, 2.5"})
+        # under the small-wire line the member tests flag it (".0",
+        # "e-") and the tape gives the exact verdict
+        assert len(small) <= yjson._SMALL_WIRE and yjson._wire_is_canonical(small) is True
+        assert yjson.dumps(json.loads(small)) == small
+        big = yjson._WIRE_COMPACT.encode(
+            {"pad": "x" * 600, "version": "1.0", "who": "e+5, 2.5", "n": [7, 8]})
+        assert yjson._wire_is_canonical(big) is True
+        assert yjson.dumps(json.loads(big)) == big
+
+    def test_gate_verdicts(self):
+        for wire in ('{"a":1}', "[1,2,{\"b\":null}]", '"a.b"', '"%s"' % ("x" * 600),
+                     '{"a": 1}'):
+            assert yjson._wire_is_canonical(wire) is True, wire[:40]
+        for wire in ("[1.5]", "[1e+16]", "[1e-05]", '{"a":2.0}', "1.5", "-0.0",
+                     '{"pad":"%s","f":0.5}' % ("x" * 600)):
+            assert yjson._wire_is_canonical(wire) is False, wire[:40]
+        # an ESCAPED lone surrogate is text; a raw one is not
+        assert yjson._wire_is_canonical('{"\\ud800": 1}') is True
+        assert yjson._wire_is_canonical('{"a":"\ud800"}') is False
+
+    def test_a_quote_free_run_of_numbers_is_not_a_key(self):
+        # 512+ characters without a quote: inside a literal, or bare
+        # structure (a long numeric array) -- only the former is a key
+        numbers = {"data": list(range(400)), "next": 1, "more": [[i, i + 1] for i in range(80)]}
+        wire = yjson._WIRE_COMPACT.encode(numbers)
+        data = wire.encode("utf-8")
+        assert max(len(part) for part in data.split(b'"')) >= 512
+        assert yjson._refused_key(data) is False
+        assert yjson._wire_is_canonical(wire) is True
+        long_value = {"pad": "x" * 3000, "data": list(range(400)), "next": 1}
+        assert yjson._wire_is_canonical(yjson._WIRE_COMPACT.encode(long_value)) is True
+        big_ints = {"data": [10 ** 80 + i for i in range(30)], "next": 1}
+        assert yjson._wire_is_canonical(yjson._WIRE_COMPACT.encode(big_ints)) is True
+
+    def test_depth_bound_stays_the_routes(self):
+        assert yjson.dumps(_nest(200)) == "[" * 200 + "1" + "]" * 200
+        with pytest.raises(F.EmitterError, match="nests too deeply"):
+            yjson.dumps(_nest(501))  # the legacy error, unchanged
+
+    def test_lone_surrogate_still_raises(self):
+        with pytest.raises(UnicodeEncodeError):
+            yjson.dumps({"a": "\ud800"})
+        with pytest.raises(UnicodeEncodeError):
+            yjson.dumps({"a": "x" * 600, "b": "\ud800"})
+
+    def test_fallback_classes_are_unchanged(self):
+        import datetime
+
+        for value in ({"a": b"xy"}, datetime.date(2020, 1, 2), {1, 2}, float("nan")):
+            assert yjson.dumps(value) == yjson._walk_dumps(value, True)
+
+    def test_without_the_tape_face(self, monkeypatch):
+        # an engine with no tape: no exact float oracle, so big wires
+        # take the engine route -- and the bytes do not move
+        monkeypatch.setattr(F, "TAPE_AVAILABLE", False)
+        for value in (self.DOCS[18], self.DOCS[23], self.DOCS[25]):
+            wire = yjson._WIRE_COMPACT.encode(value)
+            assert len(wire) > yjson._SMALL_WIRE
+            assert yjson._wire_is_canonical(wire) is False
+            want = yjson._engine_json(wire.encode("utf-8"), True)
+            if want is None:  # refused by the engine: the walk's bytes
+                want = yjson._walk_dumps(value, True)
+            assert yjson.dumps(value) == want
+
+    def test_a_drifting_engine_disables_the_fast_path(self, monkeypatch):
+        # the bytes are trusted, then VERIFIED: an engine whose writer
+        # spells the probe corpus differently keeps every byte its own
+        real = yjson._engine_json
+
+        def drifting(wire, compact):
+            out = real(wire, compact)
+            return None if out is None else out.replace("1", "one", 1)
+
+        monkeypatch.setattr(yjson, "_engine_json", drifting)
+        monkeypatch.setattr(yjson, "_canonical", None)
+        assert yjson.dumps({"a": 1, "b": "x"}) == '{"a":one,"b":"x"}'
+        assert yjson._canonical is False

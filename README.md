@@ -205,6 +205,22 @@ corpus; shape decomposition: int arrays 0.63x, float arrays 0.77x,
 long strings 0.85x, unique-key maps 0.95x. The previous pure walk
 was ~15x BEHIND — the fused materializer is the entire gap.
 
+`yeptris.json.dumps` is ctypes-only (the native materializer is a
+`loads` face): CPython's own C encoder writes the wire — it IS this
+route's floor, the encode alone times at `json.dumps` — and the engine
+round trip behind the canonical bytes (#141 quoting, #651 floats) runs
+only where it changes bytes. When the wire carries no float and the
+engine accepts it, the wire already is the canonical text: the strict
+tape's own number classification says so exactly, and a once-per-process
+probe proves on the loaded engine that every other class spells the
+same. That took the dump lane from 0.36x / 0.63x / 0.72x to
+0.83x / 0.71x / 0.84x of `json.dumps` on the audit's 142 B / 185 KB /
+2.3 MB documents (engine v0.6.112); what remains is the ceiling itself
+— beating the incumbent's encoder from ctypes means a C extension.
+`benchmark/json_dump_profile.py` is the dump referee
+(order-alternating interleave, process CPU time; ungated — the ceiling
+is stated, not enforced).
+
 ## Installing the native JSON engine (platform wheels)
 
 `pip install yeptris` on macOS (arm64, x86_64), manylinux
