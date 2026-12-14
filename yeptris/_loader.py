@@ -307,13 +307,16 @@ def _cvalue(kind, tag, text: bytes, b: int, pay: int):
     """A columnar scalar's Python value — the same conversion layer
     _value applies, entered with the C-pre-converted payload where
     the fast paths allow it."""
-    if kind == _V_STR and tag == F.TAG_BINARY:
-        # PyYAML's constructor: !!binary -> base64-decoded bytes (the
-        # lenient decode tolerates folded-block whitespace)
-        import base64
-
-        return base64.b64decode(text)
     if kind == _V_STR:
+        if tag != F.TAG_STR:
+            # An explicitly tagged scalar: ONE constructor per tag for
+            # both walks. The engine leaves kind STR whenever the tag's
+            # own conversion did not run — a !!binary (decoded here), a
+            # beyond-int64 !!int, or a mis-shaped !!int/!!float the
+            # constructor must reject. _value IS the record walk's
+            # layer, so the two cannot drift (#237: this arm used to
+            # answer the raw text, silently, where that walk raised).
+            return _value(text, tag, F.EF_IMPLICIT if b == 1 else 0)
         s = text.decode("utf-8")
         if b == 1:  # implicit-plain: PyYAML's date-only timestamps
             ts = _to_timestamp(s)
@@ -450,7 +453,7 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
         # plus a decode.
         sarena = arena.decode("utf-8") if arena.isascii() else None
         to_timestamp, maybe_bigint, cvalue = _to_timestamp, _maybe_bigint, _cvalue
-        TAG_BINARY, TAG_MERGE, TAG_STR = F.TAG_BINARY, F.TAG_MERGE, F.TAG_STR
+        TAG_MERGE, TAG_STR = F.TAG_MERGE, F.TAG_STR
         n = len(kinds)
         i = 0
         while i < n:
@@ -466,58 +469,65 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
                 # implicit-plain scalar were a measurable share of the
                 # walk. The omap member count rides the close
                 # (len(members)), so this path stays byte-identical to
-                # pristine.
+                # pristine. An UNTAGGED (or !!str) key keeps that inline
+                # route; a tagged key or value drops to the conversion
+                # layer instead of its raw text (#237).
                 o, l = offs[i], lens[i]
                 o2, l2 = offs[i + 1], lens[i + 1]
                 tag0 = tags[i]
-                key = sarena[o:o + l] if sarena is not None else arena[o:o + l].decode("utf-8")
-                if k1 == _V_STR and tags[i + 1] == TAG_BINARY:
-                    # PyYAML's constructor: !!binary -> bytes (the pair
-                    # path otherwise bypasses _cvalue)
-                    import base64
-
-                    stack[-1][key] = base64.b64decode(arena[o2:o2 + l2])
-                    i += 2
-                    continue
-                if k1 != _V_STR and tag0 == TAG_BINARY:
-                    # PyYAML's constructor: !!binary -> bytes -- the KEY's
-                    # _cvalue arm, which every non-str value goes through
-                    import base64
-
-                    key = base64.b64decode(arena[o:o + l])
-                elif bools[i] == 1:  # implicit-plain: date reshape, symbol scan
-                    # the byte window is a superset of _to_timestamp's own
-                    # (8..40 characters): only non-ASCII digits tell the
-                    # two apart, and those re-check their length inside
-                    if 8 <= l <= 64 and ("-" in key or ":" in key):
-                        ts = to_timestamp(key)
-                        if ts is not None:
-                            key = ts
+                if tag0 == TAG_STR:
+                    key = sarena[o:o + l] if sarena is not None else arena[o:o + l].decode("utf-8")
+                    if bools[i] == 1:  # implicit-plain: date reshape, symbol scan
+                        # the byte window is a superset of _to_timestamp's own
+                        # (8..40 characters): only non-ASCII digits tell the
+                        # two apart, and those re-check their length inside
+                        if 8 <= l <= 64 and ("-" in key or ":" in key):
+                            ts = to_timestamp(key)
+                            if ts is not None:
+                                key = ts
+                            elif l > 18:
+                                big = maybe_bigint(key)
+                                if big is not None:
+                                    key = big
                         elif l > 18:
                             big = maybe_bigint(key)
                             if big is not None:
                                 key = big
-                    elif l > 18:
-                        big = maybe_bigint(key)
-                        if big is not None:
-                            key = big
+                else:
+                    # A TAGGED key takes the conversion layer, never the
+                    # raw slice. This step used to read the key's tag only
+                    # when the value was NOT a str, so `!!binary a2V5: v`
+                    # kept its base64 text (the record walk decodes) and a
+                    # mis-shaped `!!int xyz` answered a plain key (that walk
+                    # raises ConstructorError) — one input, two trees (#237).
+                    key = cvalue(_V_STR, tag0, arena[o:o + l], bools[i], pays[i])
                 if key != "<<":
                     if k1 == _V_STR:
-                        val = (sarena[o2:o2 + l2] if sarena is not None
-                               else arena[o2:o2 + l2].decode("utf-8"))
-                        if bools[i + 1] == 1:
-                            if 8 <= l2 <= 64 and ("-" in val or ":" in val):
-                                ts = to_timestamp(val)
-                                if ts is not None:
-                                    val = ts
+                        if tags[i + 1] == TAG_STR:
+                            val = (sarena[o2:o2 + l2] if sarena is not None
+                                   else arena[o2:o2 + l2].decode("utf-8"))
+                            if bools[i + 1] == 1:
+                                if 8 <= l2 <= 64 and ("-" in val or ":" in val):
+                                    ts = to_timestamp(val)
+                                    if ts is not None:
+                                        val = ts
+                                    elif l2 > 18:
+                                        big = maybe_bigint(val)
+                                        if big is not None:
+                                            val = big
                                 elif l2 > 18:
                                     big = maybe_bigint(val)
                                     if big is not None:
                                         val = big
-                            elif l2 > 18:
-                                big = maybe_bigint(val)
-                                if big is not None:
-                                    val = big
+                        else:
+                            # the VALUE's tag rides the same layer: a tagged
+                            # value used to reach this step as its raw text
+                            # (#237 — and this is also what keeps a
+                            # !!binary merge value on the merge gate below,
+                            # which the old binary shortcut used to bypass)
+                            val = cvalue(_V_STR, tags[i + 1],
+                                         arena[o2:o2 + l2] if l2 else b"",
+                                         bools[i + 1], pays[i + 1])
                     elif k1 == _V_NULL:
                         val = None
                     elif k1 == _V_INT:
@@ -553,12 +563,7 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
             if kind == _V_STR:
                 o, l = offs[i], lens[i]
                 tag0 = tags[i]
-                if tag0 == TAG_BINARY:
-                    # PyYAML's constructor: !!binary -> bytes
-                    import base64
-
-                    v = base64.b64decode(arena[o:o + l])
-                else:
+                if tag0 == TAG_STR:
                     v = sarena[o:o + l] if sarena is not None else arena[o:o + l].decode("utf-8")
                     if bools[i] == 1:
                         if 8 <= l <= 64 and ("-" in v or ":" in v):
@@ -573,6 +578,11 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
                             big = maybe_bigint(v)
                             if big is not None:
                                 v = big
+                else:
+                    # a tagged scalar (key OR value): the conversion layer
+                    # decides — the same one the pair step above rides, so
+                    # the walk cannot disagree with itself (#237)
+                    v = cvalue(_V_STR, tag0, arena[o:o + l], bools[i], pays[i])
                 if pending_anchor is not None:
                     anchors[pending_anchor] = v
                     pending_anchor = None

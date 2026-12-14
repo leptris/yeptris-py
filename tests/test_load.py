@@ -371,9 +371,11 @@ class TestScalarPairStep:
         ("!!binary a2V5: 1.5", {b"key": 1.5}),
         ("!!binary a2V5:", {b"key": None}),
         ("!!binary a2V5: yes", {b"key": True}),
-        # the str:str step reads the KEY's tag nowhere (as before): the
-        # key stays its text there, where a non-str value decodes it
-        ("!!binary a2V5: str", {"a2V5": "str"}),
+        # #237: the KEY's tag is read on every value shape. This str:str
+        # arm used to be the exception — it answered the key's base64
+        # text where every other arm (and the record walk) decoded it.
+        ("!!binary a2V5: str", {b"key": "str"}),
+        ("!!binary a2V5: !!binary a2V5", {b"key": b"key"}),
         ("2020-01-02: 5", {dt.date(2020, 1, 2): 5}),
         ("12345678901234567890123: 7", {12345678901234567890123: 7}),
         ("a: yes\nb: 2", {"a": True, "b": 2}),
@@ -388,7 +390,6 @@ class TestScalarPairStep:
         ("a: 0x1F\nb: 2", {"a": 31, "b": 2}),
         ("a: 007\nb: 2", {"a": 7, "b": 2}),
         ("a: -5\nb: 2", {"a": -5, "b": 2}),
-        ("a: !!int 1.5\nb: 2", {"a": "1.5", "b": 2}),
         ("a: !!binary aGk=\nb: 2", {"a": b"hi", "b": 2}),
         # a non-ASCII arena: the byte window is a superset gate, the
         # conversion layer re-checks in characters
@@ -417,7 +418,25 @@ class TestScalarPairStep:
     @pytest.mark.parametrize("text, message", [
         ("<<: 1", "expected a mapping or list of mappings"),
         ("<<: [1]\nb: 2", "expected a mapping for merging"),
+        ("<<: !!binary aGVsbG8=\nb: 2",
+         "expected a mapping or list of mappings for merging"),
     ])
     def test_merge_key_leaves_the_fast_step(self, text, message):
+        # #237: the !!binary VALUE used to answer this step directly,
+        # bypassing the '<<' gate below it — the merge rejection is
+        # PyYAML's, and the columns walk now raises it too
+        with pytest.raises(ConstructorError, match=message):
+            yeptris.load(text)
+
+    @pytest.mark.parametrize("text, message", [
+        ("a: !!int 1.5\nb: 2", "could not construct an int"),
+        ("!!int 1.5: 2", "could not construct an int"),
+        ("!!float 1.5x: 2", "could not construct a float"),
+        ("a: !!float zz", "could not construct a float"),
+    ])
+    def test_tagged_constructor_rejects_in_the_fast_step(self, text, message):
+        # #237: a mis-shaped explicit tag reaches this step as kind STR
+        # with its tag set, so the step used to answer the raw text
+        # where the record walk (and PyYAML) rejects
         with pytest.raises(ConstructorError, match=message):
             yeptris.load(text)
