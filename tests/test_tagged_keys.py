@@ -388,6 +388,31 @@ def test_known_parity_gaps_are_at_least_lockstep(tag, sample, expected):
         pyyaml.safe_load("%s %s: v\n" % (tag, sample))
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    "engine: the two drains disagree on an UNTAGGED float whose exponent "
+    "carries no sign, under SCHEMA_11_COMPAT — the record drain answers "
+    "tag STR (PyYAML's own verdict: its float regex requires a signed "
+    "exponent) while the columnar drain answers FLOAT. The binding cannot "
+    "recover the difference (the columnar drain carries no "
+    "explicit-vs-implicit flag), so this class diverges by route until the "
+    "engine agrees with itself. Pre-existing on main, where `1e3` already "
+    "fails to load through yeptris.load at all"))
+@pytest.mark.parametrize("text", [
+    "[1e3]\n",              # main: the columnar walk RAISES here
+    "[1.5e3]\n",            # main: 1500.0 against the record walk's '1.5e3'
+    "[0.4e66]\n",
+    # the extreme length where the engine's own converter gives up: kind
+    # stays STR, so this one now constructs inf (it answered the text
+    # before #237 — the one member of the class this fix moved)
+    "[0.4e" + "0" * 120 + "1]\n",
+])
+def test_untagged_unsigned_exponent_floats_diverge_by_route(text):
+    """The residual, and its cause: NOT a tagged key (no tag is written),
+    so it is outside #237's law — but it is still one input answering
+    differently by entry point, so it is pinned rather than left silent."""
+    assert_one_answer(text)
+
+
 def test_engine_leaves_kind_str_for_unconverted_tags():
     """The engine fact behind #237, pinned: an explicitly tagged scalar
     whose own conversion did not run arrives as kind STR *carrying its
