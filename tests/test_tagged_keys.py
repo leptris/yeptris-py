@@ -401,16 +401,24 @@ def test_known_parity_gaps_are_at_least_lockstep(tag, sample, expected):
     "[1e3]\n",              # main: the columnar walk RAISES here
     "[1.5e3]\n",            # main: 1500.0 against the record walk's '1.5e3'
     "[0.4e66]\n",
-    # the extreme length where the engine's own converter gives up: kind
-    # stays STR, so this one now constructs inf (it answered the text
-    # before #237 — the one member of the class this fix moved)
-    "[0.4e" + "0" * 120 + "1]\n",
 ])
 def test_untagged_unsigned_exponent_floats_diverge_by_route(text):
     """The residual, and its cause: NOT a tagged key (no tag is written),
     so it is outside #237's law — but it is still one input answering
     differently by entry point, so it is pinned rather than left silent."""
     assert_one_answer(text)
+
+
+def test_unsigned_exponent_extreme_length_keeps_pyyamls_answer():
+    """The one member of that class this fix moved: at an exponent length
+    where the engine's own converter gives up (kind stays STR), the
+    columnar walk now constructs inf where it answered the text. The
+    bailout threshold is engine- and platform-dependent, so only the
+    stable half is pinned — the record walk answers PyYAML's string."""
+    text = "[0.4e" + "0" * 120 + "1]\n"
+    want = ["0.4e" + "0" * 120 + "1"]
+    assert _loader.load_all(text) == [want]
+    assert list(pyyaml.safe_load_all(text)) == [want]
 
 
 def test_engine_leaves_kind_str_for_unconverted_tags():
