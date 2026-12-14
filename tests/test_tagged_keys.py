@@ -211,8 +211,34 @@ def _pyyaml_docs(text):
     return list(pyyaml.safe_load_all(text))
 
 
+def _columns_walk_surfaces_collection_tags() -> bool:
+    """True when the loaded engine carries the collection-tag-text
+    surface in the COLUMNS drain. test_load.py pins the same vintage: an
+    older engine degrades !!set / !!omap to the plain shapes there, which
+    is a documented engine vintage and NOT a #237 verdict — so those two
+    contexts are only generated when the surface is present."""
+    kinds, _tags, _is_keys, _bools, offs, lens, _pays, _arena, close = \
+        yeptris._loader.F.drain_columns(b"!!set {x}", 1)
+    try:
+        return any(kinds[i] == 8 and lens[i] for i in range(len(kinds)))
+    finally:
+        close()
+
+
+VINTAGE_OK = _columns_walk_surfaces_collection_tags()
+
+# the contexts whose COLUMNAR shape rides that surface
+KEY_CONTEXT_NAMES = [c for c in KEY_CONTEXTS
+                     if c not in ("set", "omap") or VINTAGE_OK]
+SWEEP_TEMPLATES = [
+    "%s: v\n", "{%s: v}\n", "k: %s\n", "{k: %s}\n", "%s: %s\n",
+    "outer:\n  %s: v\n", "outer: {%s: v}\n", "- %s: v\n",
+    "a: &x v\n%s: *x\n", "&a %s: v\n", "---\n%s: v\n---\n%s: w\n",
+] + (["!!set\n  %s: ~\n", "!!omap\n- %s: v\n"] if VINTAGE_OK else [])
+
+
 @pytest.mark.parametrize("tag,sample,expected", TAG_SAMPLES, ids=str)
-@pytest.mark.parametrize("context", list(KEY_CONTEXTS))
+@pytest.mark.parametrize("context", KEY_CONTEXT_NAMES)
 def test_tagged_key_agrees_in_every_walk(tag, sample, expected, context):
     """A tagged KEY constructs by its tag's rule in both walks, in every
     context — never its raw text in one route and its value in another."""
@@ -288,7 +314,7 @@ BINARY_KEY_VALUES = [
 
 @pytest.mark.parametrize("value_text,expected_value", BINARY_KEY_VALUES,
                          ids=lambda v: str(v))
-@pytest.mark.parametrize("context", list(KEY_CONTEXTS))
+@pytest.mark.parametrize("context", KEY_CONTEXT_NAMES)
 def test_binary_key_across_every_value_shape(value_text, expected_value,
                                              context):
     """The #237 shape itself: a !!binary KEY. The pair step read the key's
@@ -395,12 +421,7 @@ def test_both_walks_agree_on_a_generated_tagged_sweep():
     for tag in tags:
         for sample in samples[tag]:
             tagged = "%s %s" % (tag, sample)
-            for template in (
-                    "%s: v\n", "{%s: v}\n", "k: %s\n", "{k: %s}\n",
-                    "%s: %s\n", "outer:\n  %s: v\n", "outer: {%s: v}\n",
-                    "- %s: v\n", "!!set\n  %s: ~\n", "!!omap\n- %s: v\n",
-                    "a: &x v\n%s: *x\n", "&a %s: v\n",
-                    "---\n%s: v\n---\n%s: w\n"):
+            for template in SWEEP_TEMPLATES:
                 count = template.count("%s")
                 text = template % ((tagged,) * count)
                 assert_one_answer(text)
