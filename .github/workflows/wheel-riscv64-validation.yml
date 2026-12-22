@@ -1,14 +1,14 @@
-name: riscv64 wheel validation
+name: wheel legs validation (qemu manylinux + musl)
 
-# The wheel-riscv64 leg's validation vehicle: release.yml does not run
-# on pull requests, and dispatching IT on a branch would attach wheels
-# to an existing release tag and race the PyPI publish job — so this
-# workflow runs the EXACT leg payload (scripts/build_wheel_riscv64.sh:
+# The emulated leg's validation vehicle: release.yml does not run on
+# pull requests, and dispatching IT on a branch would attach wheels to
+# an existing release tag and race the PyPI publish job — so this
+# workflow runs the EXACT leg payloads (scripts/build_wheel_manylinux.sh:
 # C build, vendored abi3 wheel, auditwheel repair, FULL pytest suite +
-# wheel smoke against the installed wheel, all inside the emulated
-# riscv64 container) with no release side effects. It fires on pull
-# requests that touch the emulated leg, and can be dispatched on any
-# branch:
+# wheel smoke against the installed wheel, inside the target
+# container; the Alpine musl legs' inline payload) with no release side
+# effects. It fires on pull requests that touch the wheel legs, and can
+# be dispatched on any branch:
 #   gh workflow run wheel-riscv64-validation.yml --ref <branch>
 # (leptris/leptris-py#346's review discipline: an emulated leg is
 # validated, or its risk is spelled out, before it rides a release).
@@ -17,11 +17,12 @@ on:
   workflow_dispatch:
   # release.yml does not run on pull requests — validate leg changes
   # ON the PR instead. Paths-gated: only edits that touch the emulated
-  # leg (release.yml, the payload script, this file) pay the QEMU tax.
+  # legs (release.yml, the payload scripts, this file) pay the QEMU tax.
   pull_request:
     paths:
       - ".github/workflows/release.yml"
       - ".github/workflows/wheel-riscv64-validation.yml"
+      - "scripts/build_wheel_manylinux.sh"
       - "scripts/build_wheel_riscv64.sh"
 
 permissions:
@@ -59,5 +60,130 @@ jobs:
             -e C_TAG="${{ env.C_TAG }}" -e PKG_TAG="${{ env.PKG_TAG }}" \
             -v "$RUNNER_TEMP:/work" -w /work \
             quay.io/pypa/manylinux_2_39_riscv64:latest \
-            bash /work/yeptris-py/scripts/build_wheel_riscv64.sh
+            bash /work/yeptris-py/scripts/build_wheel_manylinux.sh
           test -n "$(ls "$RUNNER_TEMP/dist/final"/*.whl 2>/dev/null)"
+          ls -la "$RUNNER_TEMP/dist/final"
+          case "$(basename "$RUNNER_TEMP/dist/final"/*.whl)" in
+            *manylinux_2_39_riscv64*) echo "wheel tag OK: manylinux_2_39_riscv64" ;;
+            *) echo "unexpected riscv64 wheel tag"; exit 1 ;;
+          esac
+
+  validate-manylinux:
+    name: ${{ matrix.arch }} leg (manylinux2014 container)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: i686
+            platform: linux/386
+            image: quay.io/pypa/manylinux2014_i686:latest
+            expect_tag: manylinux2014_i686
+          - arch: ppc64le
+            platform: linux/ppc64le
+            image: quay.io/pypa/manylinux2014_ppc64le:latest
+            expect_tag: manylinux2014_ppc64le
+          - arch: s390x
+            platform: linux/s390x
+            image: quay.io/pypa/manylinux2014_s390x:latest
+            expect_tag: manylinux2014_s390x
+          - arch: armv7l
+            platform: linux/arm/v7
+            image: quay.io/pypa/manylinux_2_31_armv7l:latest
+            expect_tag: manylinux2014_armv7l
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: matrix.platform != 'linux/386'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm,ppc64le,s390x
+
+      - name: Resolve the lockstep coordinates
+        shell: bash
+        run: scripts/resolve-version.sh >> "$GITHUB_ENV"
+
+      - name: Stage the checkout for the container
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/yeptris-py"
+          tar --exclude=.git --exclude=dist --exclude=build -cf - . | tar -xf - -C "$RUNNER_TEMP/yeptris-py"
+          test -f "$RUNNER_TEMP/yeptris-py/pyproject.toml"
+
+      - name: Build + test the ${{ matrix.arch }} wheel (container)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          docker run --rm --platform ${{ matrix.platform }} \
+            -e C_TAG="${{ env.C_TAG }}" -e PKG_TAG="${{ env.PKG_TAG }}" \
+            -v "$RUNNER_TEMP:/work" -w /work \
+            ${{ matrix.image }} \
+            bash /work/yeptris-py/scripts/build_wheel_manylinux.sh
+          test -n "$(ls "$RUNNER_TEMP/dist/final"/*.whl 2>/dev/null)"
+          ls -la "$RUNNER_TEMP/dist/final"
+          case "$(basename "$RUNNER_TEMP/dist/final"/*.whl)" in
+            *${{ matrix.expect_tag }}*) echo "wheel tag OK: ${{ matrix.expect_tag }}" ;;
+            *) echo "unexpected wheel tag (want ${{ matrix.expect_tag }}): $(basename "$RUNNER_TEMP/dist/final"/*.whl)"; exit 1 ;;
+          esac
+
+  validate-musl:
+    name: musllinux ${{ matrix.arch }} leg
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: i686
+            platform: linux/386
+          - arch: armv7l
+            platform: linux/arm/v7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (emulated armv7l leg)
+        if: matrix.arch == 'armv7l'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Resolve the lockstep coordinates
+        shell: bash
+        run: scripts/resolve-version.sh >> "$GITHUB_ENV"
+
+      - name: Stage the checkout for the container
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/yeptris-py"
+          tar --exclude=.git --exclude=dist --exclude=build -cf - . | tar -xf - -C "$RUNNER_TEMP/yeptris-py"
+          test -f "$RUNNER_TEMP/yeptris-py/pyproject.toml"
+
+      - name: Build + smoke the musllinux wheel (Alpine container)
+        shell: bash
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} -v "$RUNNER_TEMP:/work" -w /work python:3.12-alpine sh -c '
+            set -eux
+            apk add --no-cache build-base bash cmake ninja git
+            git config --global --add safe.directory /work
+            git clone --quiet --depth 1 --branch ${{ env.C_TAG }} https://github.com/leptris/yeptris /work/yeptris-c
+            cmake -B /work/yeptris-c/build -S /work/yeptris-c -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+              -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
+            cmake --build /work/yeptris-c/build
+            mkdir -p /work/yeptris-py/yeptris/_platform/musl
+            cp /work/yeptris-c/build/src/libyeptris.so /work/yeptris-py/yeptris/_platform/musl/
+            cd /work/yeptris-py
+            bash scripts/graft_engine_source.sh /work/yeptris-c
+            python -m pip install -q setuptools wheel build
+            YEPTRIS_VENDOR=1 YEPTRIS_LIB_PATH=/work/yeptris-c/build/src/libyeptris.so \
+              YEPTRIS_SRC=/work/yeptris-c/src \
+              python setup.py bdist_wheel --py-limited-api=cp39
+            python -m wheel tags --platform-tag musllinux_1_2_${{ matrix.arch }} --remove dist/*.whl
+            ls -la dist/*.whl
+            python -m venv /work/venv
+            /work/venv/bin/pip install -q --no-index dist/*.whl
+            cd /work
+            /work/venv/bin/python -c "import yeptris.json as y; print(\"engine:\", y.engine()); import yeptris._native; assert y.engine() == \"native\"; assert yeptris.load(\"a: [1, 2]\") == {\"a\": [1, 2]}; print(\"MUSL SMOKE PASS\")"
+          '

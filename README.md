@@ -223,11 +223,12 @@ is stated, not enforced).
 
 ## Installing the native JSON engine (platform wheels)
 
-`pip install yeptris` on macOS (arm64, x86_64), manylinux
-(x86_64, aarch64, riscv64), musllinux (x86_64, aarch64) and Windows
-(x64, ARM64) installs **platform wheels** that vendor libyeptris and
-the native JSON materializer (abi3 — one wheel per platform serves
-CPython 3.9+): zero compiler, zero env vars, `yeptris.json.engine()`
+`pip install yeptris` on macOS (universal2: arm64 + x86_64), manylinux2014
+(x86_64, aarch64, armv7l, i686, ppc64le, s390x; plus riscv64 on
+manylinux_2_34+), musllinux_1_2 (x86_64, aarch64, armv7l, i686) and Windows
+(win32, win_amd64, win_arm64) installs **platform wheels** that vendor
+libyeptris and the native JSON materializer (abi3 — one wheel per platform
+serves CPython 3.9+): zero compiler, zero env vars, `yeptris.json.engine()`
 is `native` out of the box. Every wheel is release-smoked in a clean
 venv before publish. Other platforms install the pure package (the
 strict-ffi JSON engine + YAML via libyeptris through the
@@ -237,11 +238,18 @@ strict-ffi JSON engine + YAML via libyeptris through the
 
 | Platform | Wheels | Notes |
 | --- | --- | --- |
-| Linux x86_64 (glibc) | abi3 | native runner |
-| Linux aarch64 (glibc) | abi3 | native runner |
-| Linux riscv64 (glibc) | abi3 | manylinux (glibc 2.31+); full suite under qemu (leptris-py#346's pattern) |
-| Linux x86_64 (musl) | abi3 | musllinux (Alpine) |
-| Linux aarch64 (musl) | abi3 | musllinux (Alpine) |
-| macOS arm64 + x86_64 | abi3 | universal-ish pair; x86_64 cross-built (`CMAKE_OSX_ARCHITECTURES`) |
+| Linux x86_64 (glibc) | abi3 | native runner; manylinux2014 |
+| Linux aarch64 (glibc) | abi3 | native runner; manylinux2014 |
+| Linux i686 (glibc) | abi3 | manylinux2014 container (native 32-bit) |
+| Linux armv7l (glibc) | abi3 | manylinux2014; built in the manylinux_2_31_armv7l image, full suite under qemu |
+| Linux ppc64le (glibc) | abi3 | manylinux2014; full suite under qemu |
+| Linux s390x (glibc) | abi3 | manylinux2014; full suite under qemu |
+| Linux riscv64 (glibc) | abi3 | manylinux_2_34+ (no manylinux2014 flavor); full suite under qemu (leptris-py#346's pattern) |
+| Linux x86_64 (musl) | abi3 | musllinux_1_2 (Alpine) |
+| Linux aarch64 (musl) | abi3 | musllinux_1_2 (Alpine) |
+| Linux i686 (musl) | abi3 | musllinux_1_2 (Alpine, native 32-bit) |
+| Linux armv7l (musl) | abi3 | musllinux_1_2 (Alpine, qemu) |
+| macOS arm64 + x86_64 | abi3 | universal2 (one wheel; both engine slices lipo'd, extension via ARCHFLAGS) |
+| Windows x86 | abi3 | `yeptris.dll` rides the wheel (retagged win32; 32-bit Python + Win32 toolchain) |
 | Windows x64 + ARM64 | abi3 | `yeptris.dll` rides the wheel (retagged win_amd64 / win_arm64) |
 | other platforms | pure + sdist | strict-ffi engine; compiles the vendored source at install |
