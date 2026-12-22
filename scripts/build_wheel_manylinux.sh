@@ -34,6 +34,16 @@ PKG="$WORK/yeptris-py"
 C_SRC="$WORK/yeptris-c"
 ARCH="$(uname -m)"
 
+# Offline mode (the 32-bit manylinux2014_i686 container cannot resolve
+# DNS on the runner): the workflow stages the C engine source at
+# /work/yeptris-c and an i686 wheelhouse at /work/wheelhouse; when
+# present, nothing below touches the network.
+WHEELHOUSE="$WORK/wheelhouse"
+PIP_OFFLINE=""
+if [ -d "$WHEELHOUSE" ]; then
+  PIP_OFFLINE="--no-index --find-links $WHEELHOUSE"
+fi
+
 echo "== $ARCH leg: manylinux $(cat /etc/os-release | grep -E '^PRETTY' ) =="
 uname -m
 
@@ -69,16 +79,19 @@ fi
 if [ "$need_cmake" = 1 ]; then
   if command -v apt-get >/dev/null; then
     apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake >/dev/null || \
-      "$PYTHON" -m pip install -q cmake
+      "$PYTHON" -m pip install -q $PIP_OFFLINE cmake
   else
-    "$PYTHON" -m pip install -q cmake
+    "$PYTHON" -m pip install -q $PIP_OFFLINE cmake
   fi
 fi
 cmake --version | head -1
 
-# The C core, at the lockstep tag (the CI-on-released-tag law)
+# The C core, at the lockstep tag (the CI-on-released-tag law) — or
+# the workflow's offline staging when the container has no DNS.
 git config --global --add safe.directory "$WORK" || true
-git clone --quiet --depth 1 --branch "$C_TAG" https://github.com/leptris/yeptris "$C_SRC"
+if [ ! -d "$C_SRC" ]; then
+  git clone --quiet --depth 1 --branch "$C_TAG" https://github.com/leptris/yeptris "$C_SRC"
+fi
 
 cmake -B "$C_SRC/build" -S "$C_SRC" \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
@@ -89,7 +102,11 @@ cd "$PKG"
 bash scripts/graft_engine_source.sh "$C_SRC"
 
 LIB="$C_SRC/build/src/libyeptris.so"
-python3 -m pip install -q setuptools wheel build auditwheel
+python3 -m pip install -q $PIP_OFFLINE setuptools wheel build auditwheel
+if [ -n "$PIP_OFFLINE" ]; then
+  # the offline wheelhouse carries patchelf for auditwheel too
+  python3 -m pip install -q $PIP_OFFLINE patchelf
+fi
 YEPTRIS_VENDOR=1 YEPTRIS_LIB_PATH="$LIB" \
   YEPTRIS_SRC="$C_SRC/src" \
   python3 setup.py bdist_wheel --py-limited-api=cp39
@@ -108,9 +125,9 @@ python3 -m venv "$WORK/venv"
 # cp39's ensurepip bundles pip 23.0.1, whose vendored packaging predates
 # armv7l/riscv64 manylinux support — upgrade pip FIRST or the repaired
 # wheel is rejected as "not a supported wheel on this platform"
-"$WORK/venv/bin/pip" install -q --upgrade pip
+"$WORK/venv/bin/pip" install -q $PIP_OFFLINE --upgrade pip
 "$WORK/venv/bin/pip" install -q --no-index "$WORK"/dist/final/*.whl
-"$WORK/venv/bin/pip" install -q pytest pyyaml
+"$WORK/venv/bin/pip" install -q $PIP_OFFLINE pytest pyyaml
 
 mkdir -p "$WORK/suite"
 cp -R "$PKG/tests" "$PKG/scripts" "$PKG/README.md" "$WORK/suite/"

@@ -435,12 +435,11 @@ jobs:
             platform: linux/386
             image: quay.io/pypa/manylinux2014_i686:latest
             expect_tag: manylinux2014_i686
-            # Docker's embedded DNS (127.0.0.11) is refused by the
-            # CentOS-7 i686 container's glibc resolver on the ubuntu
-            # runner ("Could not resolve host: github.com"); host
-            # networking skips the embedded DNS and reads the runner's
-            # resolver directly.
-            network: host
+            # The 32-bit CentOS-7 container cannot resolve DNS on the
+            # runner (docker's embedded DNS and the host resolver both
+            # fail from its glibc): the leg runs offline, with the C
+            # engine source and an i686 wheelhouse staged on the runner.
+            offline: 1
           - arch: ppc64le
             platform: linux/ppc64le
             image: quay.io/pypa/manylinux2014_ppc64le:latest
@@ -475,6 +474,28 @@ jobs:
           tar --exclude=.git --exclude=dist --exclude=build -cf - . | tar -xf - -C "$RUNNER_TEMP/yeptris-py"
           test -f "$RUNNER_TEMP/yeptris-py/pyproject.toml"
 
+      - name: Stage the C engine source for the offline i686 container
+        if: matrix.offline == 1
+        shell: bash
+        run: |
+          git clone --quiet --depth 1 --branch "${{ env.C_TAG }}" \
+            https://github.com/leptris/yeptris "$RUNNER_TEMP/yeptris-c"
+          test -f "$RUNNER_TEMP/yeptris-c/CMakeLists.txt"
+
+      - name: Stage the i686 wheelhouse for the offline container
+        if: matrix.offline == 1
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/wheelhouse"
+          python3 -m pip download -q --only-binary=:all: \
+            --platform manylinux2014_i686 --implementation cp \
+            --python-version 3.9 --abi cp39 \
+            -d "$RUNNER_TEMP/wheelhouse" \
+            cmake setuptools wheel build auditwheel patchelf pytest pip
+          python3 -m pip download -q --no-deps --no-binary=:all: \
+            -d "$RUNNER_TEMP/wheelhouse" pyyaml
+          ls -la "$RUNNER_TEMP/wheelhouse"
+
       - name: Build + test the ${{ matrix.arch }} wheel (container)
         shell: bash
         run: |
@@ -482,7 +503,6 @@ jobs:
           # the payload (C build, wheel, repair, full suite + smoke
           # against the installed wheel) is scripts/build_wheel_manylinux.sh
           docker run --rm --platform ${{ matrix.platform }} \
-            ${{ matrix.network && format('--network {0}', matrix.network) || '' }} \
             -e C_TAG="${{ env.C_TAG }}" -e PKG_TAG="${{ env.PKG_TAG }}" \
             -v "$RUNNER_TEMP:/work" -w /work \
             ${{ matrix.image }} \
