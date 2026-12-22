@@ -91,7 +91,9 @@ STYLE_FOLDED = 5
 # line, col, end_line, end_col, value_off, value_len, anchor_off,
 # anchor_len, tag_off, tag_len (uint32 x10). sizeof == 44 — the
 # #179 end marks added in the C 0.6.19 window (ABI-pinned).
-_RECORD = struct.Struct("<4B10I")
+# Native byte order ("="): the records are C memory, not a wire format
+# — the little-endian "<" misread them on big-endian hosts (s390x).
+_RECORD = struct.Struct("=4B10I")
 RECORD_SIZE = _RECORD.size
 assert RECORD_SIZE == 44
 
@@ -251,8 +253,10 @@ _lib.yeptris_document_build.argtypes = [_p, ctypes.c_void_p, _sz,
                                         ctypes.c_char_p, _sz]
 _lib.yeptris_document_build.restype = ctypes.c_int
 
-# YeptrisBuildEntry: op, style, reserved, off, len — 12 bytes, pinned
-BUILD_ENTRY = struct.Struct("<BBHII")
+# YeptrisBuildEntry: op, style, reserved, off, len — 12 bytes, pinned.
+# Native byte order ("="): the entries are C structs the engine reads
+# in host order (the little-endian "<" broke document_build on s390x).
+BUILD_ENTRY = struct.Struct("=BBHII")
 BUILD_SCALAR, BUILD_SEQ, BUILD_MAP, BUILD_END = 1, 2, 3, 4
 
 # restype c_void_p: the malloc'd buffer's pointer must stay a pointer
