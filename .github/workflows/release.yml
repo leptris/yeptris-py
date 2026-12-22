@@ -37,25 +37,35 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # macOS universal2 (arm64 + x86_64 in one wheel): the two
+          # engine slices build separately and lipo into one dylib; the
+          # extension compiles with ARCHFLAGS on both arches.
           - os: macos-latest
-          # Intel macs: GitHub retired the free x86_64 runners — the
-          # Apple toolchain cross-builds on the arm leg instead
-          # (the smoke step can't load a cross dylib, so it is skipped)
-          - os: macos-latest
-            arch: x86_64
+            arch: universal2
           - os: ubuntu-latest
           - os: ubuntu-24.04-arm
           # Windows (the leptris-py legs): the ctypes ladder vendors
           # yeptris.dll, and the native abi3 accelerator is optional —
           # a pure wheel + the vendored DLL carries full native parse
-          # speed; the wheel retags win_amd64 (x64) / win_arm64 (arm).
+          # speed; the wheel retags win_amd64 (x64) / win_arm64 (arm) /
+          # win32 (x86: 32-bit Python + the Win32 MSVC toolchain).
           - os: windows-latest
           - os: windows-11-arm
+          - os: windows-latest
+            arch: x86
+            python_arch: x86
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        if: matrix.python_arch != 'x86'
         with:
           python-version: "3.13"
+      # win32: 32-bit Python (setup-python's x86 architecture build)
+      - uses: actions/setup-python@v5
+        if: matrix.python_arch == 'x86'
+        with:
+          python-version: "3.13"
+          architecture: x86
 
       - name: Resolve the lockstep coordinates
         shell: bash
@@ -77,18 +87,37 @@ jobs:
       - name: Build the C shared library
         shell: bash
         run: |
-          ARCH_FLAGS=""
-          if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            ARCH_FLAGS="-DCMAKE_OSX_ARCHITECTURES=x86_64"
-          fi
-          if [ "$RUNNER_OS" = "Windows" ]; then
+          if [ "${{ matrix.arch }}" = "universal2" ]; then
+            # universal2: the two slices build separately — the engine's
+            # per-ISA TU pick is single-arch (CMAKE_OSX_ARCHITECTURES
+            # "arm64;x86_64" would pick the x86 AVX2 TU for both) — and
+            # lipo merges the dylibs into one.
+            for a in arm64 x86_64; do
+              cmake -B "libyeptris-src/build-$a" -S libyeptris-src -G Ninja \
+                -DCMAKE_OSX_ARCHITECTURES="$a" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+                -DCMAKE_BUILD_TYPE=Release -DYEPTRIS_BUILD_TESTING=OFF \
+                -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
+              cmake --build "libyeptris-src/build-$a"
+            done
+            mkdir -p libyeptris-src/build-uni
+            lipo -create \
+              libyeptris-src/build-arm64/src/libyeptris.0.dylib \
+              libyeptris-src/build-x86_64/src/libyeptris.0.dylib \
+              -output libyeptris-src/build-uni/libyeptris.0.dylib
+            ln -sf libyeptris.0.dylib libyeptris-src/build-uni/libyeptris.dylib
+            lipo -archs libyeptris-src/build-uni/libyeptris.0.dylib
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            WIN_ARCH_FLAGS=""
+            if [ "${{ matrix.arch }}" = "x86" ]; then
+              WIN_ARCH_FLAGS="-A Win32"
+            fi
             cmake -B libyeptris-src/build -S libyeptris-src \
+              $WIN_ARCH_FLAGS \
               -DYEPTRIS_BUILD_TESTING=OFF \
               -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
             cmake --build libyeptris-src/build --config Release
           else
             cmake -B libyeptris-src/build -S libyeptris-src -G Ninja \
-              $ARCH_FLAGS \
               -DCMAKE_BUILD_TYPE=Release -DYEPTRIS_BUILD_TESTING=OFF \
               -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
             cmake --build libyeptris-src/build
@@ -102,8 +131,15 @@ jobs:
         shell: bash
         run: |
           if [ "$(uname -s)" = "Darwin" ]; then
-            LIB="$GITHUB_WORKSPACE/libyeptris-src/build/src/libyeptris.dylib"
             export MACOSX_DEPLOYMENT_TARGET=11.0
+            if [ "${{ matrix.arch }}" = "universal2" ]; then
+              LIB="$GITHUB_WORKSPACE/libyeptris-src/build-uni/libyeptris.dylib"
+              # the extension compiles both slices (distutils honours
+              # ARCHFLAGS on macOS)
+              export ARCHFLAGS="-arch arm64 -arch x86_64"
+            else
+              LIB="$GITHUB_WORKSPACE/libyeptris-src/build/src/libyeptris.dylib"
+            fi
           elif [ "$(uname -s)" = "MINGW"* ] || [ "$RUNNER_OS" = "Windows" ]; then
             # the VS generator stages the DLL under bin/Release
             LIB="$GITHUB_WORKSPACE/libyeptris-src/build/bin/Release/yeptris.dll"
@@ -130,14 +166,16 @@ jobs:
             python3 -m pip install -q wheel
             if [ "$(uname -m)" = "arm64" ] || [ "${{ matrix.os }}" = "windows-11-arm" ]; then
               python3 -m wheel tags --platform-tag win_arm64 --remove dist/*.whl
+            elif [ "${{ matrix.arch }}" = "x86" ]; then
+              python3 -m wheel tags --platform-tag win32 --remove dist/*.whl
             else
               python3 -m wheel tags --platform-tag win_amd64 --remove dist/*.whl
             fi
             mv dist/*.whl dist/final/
           elif [ "$(uname -s)" = "Darwin" ]; then
-            TAG="macosx_11_0_arm64"
-            if [ "${{ matrix.arch }}" = "x86_64" ]; then
-              TAG="macosx_11_0_x86_64"
+            TAG="macosx_11_0_universal2"
+            if [ "${{ matrix.arch }}" != "universal2" ]; then
+              TAG="macosx_11_0_arm64"
             fi
             python3 -m wheel tags --platform-tag "$TAG" --remove dist/*.whl
             mv dist/*.whl dist/final/
@@ -146,7 +184,6 @@ jobs:
           fi
 
       - name: Smoke the installed wheel (clean venv, no env)
-        if: matrix.arch != 'x86_64'
         shell: bash
         run: |
           python3 -m venv "$RUNNER_TEMP/smokevenv"
@@ -157,6 +194,19 @@ jobs:
           cd "$RUNNER_TEMP"
           env -u YEPTRIS_LIB_PATH -u YEPTRIS_SRC \
             "$VB/python" "$GITHUB_WORKSPACE/scripts/wheel_smoke.py"
+
+      - name: Verify the universal2 slices (macOS)
+        if: matrix.arch == 'universal2'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/uni"
+          python3 -m zipfile -e dist/final/*.whl "$RUNNER_TEMP/uni"
+          for f in "$RUNNER_TEMP/uni/yeptris/_native.abi3.so" \
+                   "$RUNNER_TEMP"/uni/yeptris/_platform/*/libyeptris.0.dylib; do
+            echo "$f: $(lipo -archs "$f")"
+            lipo -archs "$f" | grep -qw arm64
+            lipo -archs "$f" | grep -qw x86_64
+          done
 
       - name: Attach the wheel to the release
         shell: bash
@@ -218,19 +268,33 @@ jobs:
   # musllinux_1_2_<arch> (the abi3 wheel is arch-portable within the
   # tag); smoke installs + imports inside the same image.
   wheel-musl:
-    name: musllinux wheel (${{ matrix.os }})
+    name: musllinux wheel (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             arch: x86_64
+            platform: linux/amd64
           - os: ubuntu-24.04-arm
             arch: aarch64
+            platform: linux/arm64
+          - os: ubuntu-latest
+            arch: i686
+            platform: linux/386
+          - os: ubuntu-latest
+            arch: armv7l
+            platform: linux/arm/v7
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up QEMU (emulated armv7l leg)
+        if: matrix.arch == 'armv7l'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
 
       - name: Resolve the lockstep coordinates
         shell: bash
@@ -249,7 +313,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/dist"
-          docker run --rm -v "$RUNNER_TEMP:/work" -w /work python:3.12-alpine sh -c '
+          docker run --rm --platform ${{ matrix.platform }} -v "$RUNNER_TEMP:/work" -w /work python:3.12-alpine sh -c '
             set -eux
             apk add --no-cache build-base bash cmake ninja git
             git config --global --add safe.directory /work
@@ -328,15 +392,102 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/dist"
           # the payload (C build, wheel, repair, full suite + smoke
-          # against the installed wheel) is scripts/build_wheel_riscv64.sh
+          # against the installed wheel) is scripts/build_wheel_manylinux.sh
           docker run --rm --platform linux/riscv64 \
             -e C_TAG="${{ env.C_TAG }}" -e PKG_TAG="${{ env.PKG_TAG }}" \
             -v "$RUNNER_TEMP:/work" -w /work \
             quay.io/pypa/manylinux_2_39_riscv64:latest \
-            bash /work/yeptris-py/scripts/build_wheel_riscv64.sh
+            bash /work/yeptris-py/scripts/build_wheel_manylinux.sh
           test -n "$(ls "$RUNNER_TEMP/dist/final"/*.whl 2>/dev/null)"
+          ls -la "$RUNNER_TEMP/dist/final"
+          case "$(basename "$RUNNER_TEMP/dist/final"/*.whl)" in
+            *manylinux_2_39_riscv64*) echo "wheel tag OK: manylinux_2_39_riscv64" ;;
+            *) echo "unexpected riscv64 wheel tag"; exit 1 ;;
+          esac
 
       - name: Attach the riscv64 wheel to the release
+        shell: bash
+        run: |
+          gh release view "${{ env.PKG_TAG }}" >/dev/null 2>&1 || \
+            gh release create "${{ env.PKG_TAG }}" --title "${{ env.PKG_TAG }}" --generate-notes || \
+            echo "release created concurrently; uploading to it"
+          gh release upload "${{ env.PKG_TAG }}" "$RUNNER_TEMP/dist/final"/*.whl --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+
+  # The manylinux2014 legs beyond the native runners' x86_64/aarch64
+  # (and the riscv64 leg above): the pypa manylinux2014 images under
+  # QEMU (i686 runs natively on the x86_64 runner). The armv7l leg
+  # builds in the manylinux_2_31_armv7l image — pypa ships no
+  # manylinux2014_armv7l — and auditwheel picks the policy from the
+  # symbols the wheel references, so a build needing nothing past
+  # GLIBC_2.17 comes out manylinux2014_armv7l (asserted below).
+  wheel-manylinux:
+    name: manylinux wheel (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: i686
+            platform: linux/386
+            image: quay.io/pypa/manylinux2014_i686:latest
+            expect_tag: manylinux2014_i686
+          - arch: ppc64le
+            platform: linux/ppc64le
+            image: quay.io/pypa/manylinux2014_ppc64le:latest
+            expect_tag: manylinux2014_ppc64le
+          - arch: s390x
+            platform: linux/s390x
+            image: quay.io/pypa/manylinux2014_s390x:latest
+            expect_tag: manylinux2014_s390x
+          - arch: armv7l
+            platform: linux/arm/v7
+            image: quay.io/pypa/manylinux_2_31_armv7l:latest
+            expect_tag: manylinux2014_armv7l
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: matrix.platform != 'linux/386'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm,ppc64le,s390x
+
+      - name: Resolve the lockstep coordinates
+        shell: bash
+        run: scripts/resolve-version.sh >> "$GITHUB_ENV"
+
+      - name: Stage the checkout for the container
+        shell: bash
+        run: |
+          # the container's /work mount is RUNNER_TEMP — the wheel build
+          # consumes the staged tree (the workspace itself is not mounted)
+          mkdir -p "$RUNNER_TEMP/yeptris-py"
+          tar --exclude=.git --exclude=dist --exclude=build -cf - . | tar -xf - -C "$RUNNER_TEMP/yeptris-py"
+          test -f "$RUNNER_TEMP/yeptris-py/pyproject.toml"
+
+      - name: Build + test the ${{ matrix.arch }} wheel (container)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          # the payload (C build, wheel, repair, full suite + smoke
+          # against the installed wheel) is scripts/build_wheel_manylinux.sh
+          docker run --rm --platform ${{ matrix.platform }} \
+            -e C_TAG="${{ env.C_TAG }}" -e PKG_TAG="${{ env.PKG_TAG }}" \
+            -v "$RUNNER_TEMP:/work" -w /work \
+            ${{ matrix.image }} \
+            bash /work/yeptris-py/scripts/build_wheel_manylinux.sh
+          test -n "$(ls "$RUNNER_TEMP/dist/final"/*.whl 2>/dev/null)"
+          ls -la "$RUNNER_TEMP/dist/final"
+          case "$(basename "$RUNNER_TEMP/dist/final"/*.whl)" in
+            *${{ matrix.expect_tag }}*) echo "wheel tag OK: ${{ matrix.expect_tag }}" ;;
+            *) echo "unexpected wheel tag (want ${{ matrix.expect_tag }}): $(basename "$RUNNER_TEMP/dist/final"/*.whl)"; exit 1 ;;
+          esac
+
+      - name: Attach the ${{ matrix.arch }} wheel to the release
         shell: bash
         run: |
           gh release view "${{ env.PKG_TAG }}" >/dev/null 2>&1 || \
@@ -350,7 +501,7 @@ jobs:
   publish:
     name: Publish to PyPI (Trusted Publisher)
     runs-on: ubuntu-latest
-    needs: [wheel, pure, wheel-musl, wheel-riscv64]
+    needs: [wheel, pure, wheel-musl, wheel-riscv64, wheel-manylinux]
     environment: pypi
     steps:
       - uses: actions/checkout@v4

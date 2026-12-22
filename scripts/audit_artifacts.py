@@ -32,4 +32,26 @@ for s in sdists:
     assert any(n.endswith("vendor/libyeptris/CMakeLists.txt") for n in names), \
         f"{s}: no engine source for build-on-install"
 
-print(f"artifact doctrine OK: {len(wheels)} wheels, {len(sdists)} sdist")
+# Wheel matrix coverage: every required platform tag must ship — a
+# dropped or failed leg fails the publish (gates beat conventions).
+REQUIRED_TAGS = [
+    "macosx_11_0_universal2",
+    "manylinux2014_x86_64",
+    "manylinux2014_aarch64",
+    "manylinux2014_armv7l",
+    "manylinux2014_i686",
+    "manylinux2014_ppc64le",
+    "manylinux2014_s390x",
+    "musllinux_1_2_x86_64",
+    "musllinux_1_2_aarch64",
+    "musllinux_1_2_armv7l",
+    "musllinux_1_2_i686",
+    "win32",
+    "win_amd64",
+    "win_arm64",
+]
+missing = [t for t in REQUIRED_TAGS if not any(t in w for w in wheels)]
+assert not missing, f"missing wheel platform tags: {missing}"
+
+print(f"artifact doctrine OK: {len(wheels)} wheels, {len(sdists)} sdist; "
+      f"coverage OK: {len(REQUIRED_TAGS)} required tags present")
