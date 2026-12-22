@@ -143,7 +143,8 @@ jobs:
             cmake setuptools wheel build auditwheel patchelf pytest pip cython \
             exceptiongroup tomli typing_extensions
           python3 -m pip download -q --no-deps --no-binary=:all: \
-            -d "$RUNNER_TEMP/wheelhouse" pyyaml
+            --python-version 3.9 --implementation cp --abi cp39 \
+            -d "$RUNNER_TEMP/wheelhouse" "pyyaml==6.0.3"
           ls -la "$RUNNER_TEMP/wheelhouse"
 
       - name: Build + test the ${{ matrix.arch }} wheel (container)
