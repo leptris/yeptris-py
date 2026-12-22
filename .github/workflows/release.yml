@@ -491,7 +491,7 @@ jobs:
             --platform manylinux2014_i686 --implementation cp \
             --python-version 3.9 --abi cp39 \
             -d "$RUNNER_TEMP/wheelhouse" \
-            cmake setuptools wheel build auditwheel patchelf pytest pip
+            cmake setuptools wheel build auditwheel patchelf pytest pip cython
           python3 -m pip download -q --no-deps --no-binary=:all: \
             -d "$RUNNER_TEMP/wheelhouse" pyyaml
           ls -la "$RUNNER_TEMP/wheelhouse"
