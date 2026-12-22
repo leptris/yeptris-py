@@ -86,6 +86,7 @@ jobs:
             platform: linux/386
             image: quay.io/pypa/manylinux2014_i686:latest
             expect_tag: manylinux2014_i686
+            network: host
           - arch: ppc64le
             platform: linux/ppc64le
             image: quay.io/pypa/manylinux2014_ppc64le:latest
@@ -123,6 +124,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/dist"
           docker run --rm --platform ${{ matrix.platform }} \
+            ${{ matrix.network && format('--network {0}', matrix.network) || '' }} \
             -e C_TAG="${{ inputs.engine_ref || env.C_TAG }}" -e PKG_TAG="${{ env.PKG_TAG }}" \
             -v "$RUNNER_TEMP:/work" -w /work \
             ${{ matrix.image }} \
