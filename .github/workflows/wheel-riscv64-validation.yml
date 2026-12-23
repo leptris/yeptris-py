@@ -77,7 +77,7 @@ jobs:
   validate-manylinux:
     name: ${{ matrix.arch }} leg (manylinux2014 container)
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
