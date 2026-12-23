@@ -121,18 +121,25 @@ ls -la "$WORK/dist/final"
 # the wheel + the test deps. The suite runs OUTSIDE the package tree —
 # conftest.py's sys.path probe would otherwise shadow the wheel with
 # the source tree (which has no _native extension of its own).
+export PYTHONUNBUFFERED=1
+echo "== venv: creating $WORK/venv"
 python3 -m venv "$WORK/venv"
+echo "== venv: created; upgrading pip"
 # cp39's ensurepip bundles pip 23.0.1, whose vendored packaging predates
 # armv7l/riscv64 manylinux support — upgrade pip FIRST or the repaired
 # wheel is rejected as "not a supported wheel on this platform"
-"$WORK/venv/bin/pip" install -q $PIP_OFFLINE --upgrade pip
-"$WORK/venv/bin/pip" install -q --no-index "$WORK"/dist/final/*.whl
-"$WORK/venv/bin/pip" install -q $PIP_OFFLINE pytest pyyaml
+"$WORK/venv/bin/pip" install $PIP_OFFLINE --upgrade pip
+echo "== pip: upgraded; installing wheel"
+"$WORK/venv/bin/pip" install --no-index "$WORK"/dist/final/*.whl
+echo "== pip: wheel installed; installing test deps"
+"$WORK/venv/bin/pip" install $PIP_OFFLINE pytest pyyaml
+echo "== pip: test deps installed; running pytest"
 
 mkdir -p "$WORK/suite"
 cp -R "$PKG/tests" "$PKG/scripts" "$PKG/README.md" "$WORK/suite/"
 cd "$WORK/suite"
 "$WORK/venv/bin/python" -m pytest tests -q
+echo "== pytest: done; running smoke"
 
 # The release smoke battery, no env overrides (the vendored-lib proof)
 cd "$WORK"
