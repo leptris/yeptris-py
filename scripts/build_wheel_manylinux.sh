@@ -121,18 +121,23 @@ ls -la "$WORK/dist/final"
 # the wheel + the test deps. The suite runs OUTSIDE the package tree —
 # conftest.py's sys.path probe would otherwise shadow the wheel with
 # the source tree (which has no _native extension of its own).
+echo "== $(date -u +%H:%M:%S) venv =="
 python3 -m venv "$WORK/venv"
 # cp39's ensurepip bundles pip 23.0.1, whose vendored packaging predates
 # armv7l/riscv64 manylinux support — upgrade pip FIRST or the repaired
 # wheel is rejected as "not a supported wheel on this platform"
+echo "== $(date -u +%H:%M:%S) pip upgrade =="
 "$WORK/venv/bin/pip" install -q $PIP_OFFLINE --upgrade pip
+echo "== $(date -u +%H:%M:%S) install wheel =="
 "$WORK/venv/bin/pip" install -q --no-index "$WORK"/dist/final/*.whl
+echo "== $(date -u +%H:%M:%S) install pytest pyyaml =="
 "$WORK/venv/bin/pip" install -q $PIP_OFFLINE pytest pyyaml
 
 mkdir -p "$WORK/suite"
 cp -R "$PKG/tests" "$PKG/scripts" "$PKG/README.md" "$WORK/suite/"
 cd "$WORK/suite"
-"$WORK/venv/bin/python" -m pytest tests -q
+echo "== $(date -u +%H:%M:%S) pytest (-u, verbose: progress visible while streaming) =="
+"$WORK/venv/bin/python" -u -m pytest tests -v
 
 # The release smoke battery, no env overrides (the vendored-lib proof)
 cd "$WORK"
