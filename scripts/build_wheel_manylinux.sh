@@ -137,6 +137,73 @@ mkdir -p "$WORK/suite"
 cp -R "$PKG/tests" "$PKG/scripts" "$PKG/README.md" "$WORK/suite/"
 cd "$WORK/suite"
 echo "== $(date -u +%H:%M:%S) pytest (-u, verbose: progress visible while streaming) =="
+if [ "$ARCH" = "s390x" ]; then
+  cat > "$WORK/diag.py" <<'PY'
+import ctypes, faulthandler
+faulthandler.dump_traceback_later(15, exit=True)
+import yeptris
+from yeptris import _ffi as F
+print("VER", getattr(yeptris, "__version__", "?"), "ENGINE", F._ENGINE_VERSION,
+      "COLUMNS", F.COLUMNS, "RECORD_SIZE", F.RECORD_SIZE, flush=True)
+def show(label, fn):
+    try:
+        print(label, repr(fn()), flush=True)
+    except Exception as e:
+        print(label, "EXC", type(e).__name__, str(e)[:300], flush=True)
+show("load_b64_1", lambda: yeptris.load("k: !!binary YWJj"))
+show("load_b64_2", lambda: yeptris.load("k: !!binary |\n  YWJq\n"))
+show("dump_b", lambda: yeptris.dump({"b": b"\xb0\x98abc"}))
+show("rt", lambda: yeptris.load(yeptris.dump({"b": b"\xb0\x98abc"})))
+def dc():
+    c = F._ValueColumns()
+    payload = b"k: !!binary YWJj"
+    st = F._lib.yeptris_value_drain_columns(payload, len(payload), 0, ctypes.byref(c))
+    out = ("status", st, "count", c.count, "arena_len", c.arena_len)
+    if st == 0 and c.count:
+        n = c.count
+        kinds = ctypes.string_at(c.kinds, n)
+        tags = ctypes.string_at(c.tags, n)
+        isk = ctypes.string_at(c.is_keys, n)
+        bools = ctypes.string_at(c.bools, n)
+        offs = (ctypes.c_uint32 * n).from_address(c.offs)
+        lens = (ctypes.c_uint32 * n).from_address(c.lens)
+        pays = (ctypes.c_int64 * n).from_address(c.payloads)
+        arena = ctypes.string_at(c.arena, c.arena_len)
+        out += ("kinds", list(kinds), "tags", list(tags), "is_keys", list(isk),
+                "bools", list(bools), "offs", list(offs), "lens", list(lens),
+                "pays", list(pays), "arena", arena)
+        F._lib.yeptris_value_free_columns(ctypes.byref(c))
+    return out
+show("dc", dc)
+print("record drain pieces:", flush=True)
+rec = F._lib.yeptris_recorder_new_ex(0)
+data = b'a: "x\\0y"\nb: tail\n'
+print("data len", len(data), repr(data), flush=True)
+st = F._lib.yeptris_recorder_feed(rec, data, len(data), 1)
+print("feed st", st, flush=True)
+n = ctypes.c_size_t(0)
+raw = F._lib.yeptris_recorder_records(rec, ctypes.byref(n))
+al = ctypes.c_size_t(0)
+ap = F._lib.yeptris_recorder_arena(rec, ctypes.byref(al))
+print("n", n.value, "alen", al.value, flush=True)
+if n.value and n.value < 1000:
+    body = ctypes.string_at(raw, n.value * F.RECORD_SIZE)
+    print("records:", [tuple(r) for r in F._RECORD.iter_unpack(body)], flush=True)
+print("arena:", ctypes.string_at(ap, al.value) if al.value < 1000 else ("HUGE", al.value), flush=True)
+PY
+  cat > "$WORK/diag_drain.py" <<'PY'
+import faulthandler
+faulthandler.dump_traceback_later(12, exit=True)
+from yeptris._ffi import drain
+print("drain start", flush=True)
+r, a = drain(b'a: "x\\0y"\nb: tail\n', 0)
+print("drain done", len(r), a, flush=True)
+PY
+  timeout 90 "$WORK/venv/bin/python" -u "$WORK/diag.py" || echo "diag rc=$?"
+  timeout 20 "$WORK/venv/bin/python" -u "$WORK/diag_drain.py" || echo "drain rc=$?"
+  "$WORK/venv/bin/python" -u -m pytest tests/test_binary.py -k "round_trip_all_shapes or load_both_spellings or pyyaml_cross_compatibility" -vv || echo "pytest rc=$?"
+  exit 1
+fi
 "$WORK/venv/bin/python" -u -m pytest tests -v
 
 # The release smoke battery, no env overrides (the vendored-lib proof)
