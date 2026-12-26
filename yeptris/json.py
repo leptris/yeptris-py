@@ -179,10 +179,9 @@ __all__ = ["loads", "dumps", "dump", "engine", "JSONDecodeError"]
 # --- dumps: the wire-is-canonical economy (#234) --------------------------
 # This face has no C extension, and the only C-speed walker of a host
 # tree ctypes can reach is CPython's own JSON encoder: the stdlib wire
-# IS this route's floor (the encode alone times at json.dumps, within
-# a few percent either way). What the route removes is everything the
-# old one did after it -- the engine round trip (parse + serialize +
-# two copies), a quarter to a third of the old dump. Whenever the wire
+# IS this route's floor. What the route removes is everything the old
+# one did after it -- the engine round trip (parse + serialize + two
+# copies), a quarter to a third of the old dump. Whenever the wire
 # carries no float and the engine accepts it, the canonical writer
 # would hand back exactly these bytes.
 #
@@ -202,17 +201,34 @@ __all__ = ["loads", "dumps", "dump", "engine", "JSONDecodeError"]
 #     emits the stdlib wire for every non-float class. A mismatch (an
 #     engine with another escape table) disables the fast path: the
 #     bytes stay the engine's.
-# Past this point the ctypes-only design has no lever left: the gate
-# costs 12-24% of an encode on the audit's 142 B-2.3 MB documents, and
-# beating json.dumps itself means replacing its encoder -- a C
-# extension.
+# Past the gate the ctypes-only design has exactly one lever left, and
+# #249 took it: `json.dumps` is not the floor -- the ENCODE is. The
+# function pays a JSONEncoder construction per call, a _json C encoder
+# construction per call, and a circular-marker dict insert + probe per
+# container, none of which is the walk that produces the bytes (the
+# encoders below). What remains after that IS the C encoder's own walk,
+# and beating THAT means replacing the encoder -- a C extension.
 
-# One encoder per padding, built once: json.dumps constructs a
-# JSONEncoder per call (a fifth of a small document's whole encode)
+# One encoder per padding, built once, and BEHIND each one a single
+# reused _json C encoder object (#249). json.dumps constructs a
+# JSONEncoder per call (a fifth of a small document's whole encode) --
+# and JSONEncoder.encode() then constructs the C encoder per call too.
+# The only state that object carries between calls is its
+# circular-reference marker table, and `check_circular` is a public
+# knob: False hands the C encoder a NULL table, which skips a dict
+# insert and probe per container AND leaves nothing to reset, so one
+# object serves every call. Measured on the serialbench documents
+# (CPython 3.12, process CPU time, 9 interleaved pairs): the NULL table
+# alone 1.24-1.26x at 186 KB / 2.3 MB, the reuse on top of it 1.75x at
+# 142 B -- the encode was 84% of a small document's whole dump. A cycle
+# then raises RecursionError instead of ValueError: both reach the
+# entry walk, whose depth cap owns the verdict.
 _WIRE_COMPACT = _stdlib_json.JSONEncoder(
-    separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    check_circular=False)
 _WIRE_SPACED = _stdlib_json.JSONEncoder(
-    separators=(", ", ": "), ensure_ascii=False, allow_nan=False)
+    separators=(", ", ": "), ensure_ascii=False, allow_nan=False,
+    check_circular=False)
 
 # YEP_T_FLOAT (tape.h)
 _TAPE_FLOAT = b"\x05"
@@ -263,6 +279,79 @@ _PROBE = (
     {"k: v, w": "a:b", "[x]": "{y}", "": 0, "\\/": "/"},
 )
 
+# The wire-encoder probe corpus: every _PROBE class plus the scalar
+# roots JSONEncoder.encode() answers without iterencode at all -- the
+# reused C encoder takes the root through the same object (#249).
+_PROBE_WIRE = _PROBE + ("a root", 7, 1.5, None, True)
+
+# The reused _json C encoders, or (None, None) -- the JSONEncoder route.
+# None = the loaded CPython has not been asked yet; the probe proves on
+# THAT interpreter that one object spells every probe class exactly as
+# the JSONEncoder does and refuses exactly what it refuses. A _json with
+# another signature or another escape table keeps the stdlib route: the
+# bytes never move (the trust-then-verify law the canonical probe below
+# already rides).
+_FAST_WIRE = None
+
+
+def _probe_fast_wire():
+    from json import encoder as _jenc
+
+    make = getattr(_jenc, "c_make_encoder", None)
+    encode_str = getattr(_jenc, "encode_basestring", None)
+    if make is None or encode_str is None:
+        return None, None
+    try:
+        pair = tuple(
+            make(None, None, encode_str, None, key_sep, item_sep,
+                 False, False, False)
+            for key_sep, item_sep in ((":", ","), (": ", ", ")))
+    except (TypeError, ValueError):  # another _json signature
+        return None, None
+    for fast, slow in ((pair[0], _WIRE_COMPACT), (pair[1], _WIRE_SPACED)):
+        for value in _PROBE_WIRE:
+            try:
+                want = slow.encode(value)
+            except (TypeError, ValueError, RecursionError):
+                return None, None  # a probe class the stdlib refuses
+            try:
+                got = "".join(fast(value, 0))
+            except Exception:  # noqa: BLE001 -- any refusal is a drift
+                return None, None
+            if got != want:
+                return None, None
+        try:
+            slow.encode(object())  # the unencodable class raises
+        except TypeError:
+            pass
+        except Exception:  # noqa: BLE001
+            return None, None
+        else:
+            return None, None
+        try:
+            fast(object(), 0)
+        except TypeError:
+            pass
+        except Exception:  # noqa: BLE001
+            return None, None
+        else:
+            return None, None
+    return pair
+
+
+def wire_encode(obj, compact: bool = True) -> str:
+    """The stdlib C encoder's wire for one Python value -- the dump
+    route's floor, reached without constructing an encoder per call.
+    Raises exactly what :meth:`json.JSONEncoder.encode` raises."""
+    global _FAST_WIRE
+    fast = _FAST_WIRE
+    if fast is None:
+        fast = _FAST_WIRE = _probe_fast_wire()
+    enc = fast[0 if compact else 1]
+    if enc is not None:
+        return "".join(enc(obj, 0))
+    return (_WIRE_COMPACT if compact else _WIRE_SPACED).encode(obj)
+
 
 def dumps(obj, *, compact: bool = True) -> str:
     """Serialize a plain Python value as strict JSON (yeptris-py#138).
@@ -289,8 +378,8 @@ def dumps(obj, *, compact: bool = True) -> str:
     """
     if F.JSON_SERIALIZE_AVAILABLE:
         try:
-            wire = (_WIRE_COMPACT if compact else _WIRE_SPACED).encode(obj)
-        except (TypeError, ValueError):
+            wire = wire_encode(obj, compact)
+        except (TypeError, ValueError, RecursionError):
             wire = None  # the entry walk owns the unsupported cases
         if wire is not None:
             if _wire_is_canonical(wire):
