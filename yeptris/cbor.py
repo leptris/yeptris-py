@@ -8,13 +8,17 @@
 #   key gate: a map with non-text keys can never take the route) + ONE
 #   compact JSON render + stdlib json.loads (its C scanner). Measured
 #   8.7x on the serialbench medium fixture, 1.5x behind cbor2 (was
-#   12.9x).
+#   12.9x). On C v0.6.99+ the STRICT profile IS the whole typed-key
+#   gate (it rejects non-text keys outright, yeptris#1773), so the
+#   render needs no scans of its own -- probed on the loaded engine,
+#   once per process (#249); older engines keep them.
 #
-#   dump: a plain-tree gate (every dict key str) + stdlib json.dumps
-#   (its C encoder) + yeptris_parse_json + the C encoder. Measured
-#   3.8x, 1.7x behind cbor2.dumps (was 6.4x). The gate is load-bearing:
-#   json.dumps silently coerces int/float/bool/None keys to text, and
-#   those must keep riding the document walk, which types them.
+#   dump: a plain-tree gate (every dict key str) + the shared stdlib
+#   wire encoder (yeptris.json.wire_encode: its C encoder, reused) +
+#   yeptris_parse_json + the C encoder. Measured 3.8x, 1.7x behind
+#   cbor2.dumps (was 6.4x). The gate is load-bearing: the encoder
+#   silently coerces int/float/bool/None keys to text, and those must
+#   keep riding the document walk, which types them.
 #
 # Both routes fall back to the original document walk — decode to the
 # YAML serialization (the same DOM, so semantics match) and the
@@ -36,6 +40,7 @@ import json as _json
 
 from . import _dumper
 from . import _ffi as F
+from .json import wire_encode as _wire_json
 
 STRICT = 1  # decode: reject non-minimal length arguments
 CANONICAL = 2  # encode: RFC 8949 s4.2.1 core deterministic profile
@@ -100,6 +105,34 @@ def _wire_text_key(raw: bytes) -> bool:
     return b'"true":' in raw or b'"false":' in raw or b'"null":' in raw
 
 
+# None = not probed yet: does the LOADED engine's STRICT profile reject
+# non-text map keys? C v0.6.99 (yeptris#1773) made it reject bool, null,
+# int, float and byte-string keys outright, so a STRICT decode can never
+# hand back a tree whose render carries a coerced key -- and a TEXT key
+# that happens to be spelled "true"/"null" is legitimate CBOR the wire
+# route materializes exactly. The three whole-render scans above then
+# decide nothing, and they cost 11-12% of the parse lane on the audit's
+# 103 B / 146 KB / 1.8 MB items (#249). Older engines keep them.
+_strict_text_keys = None
+
+
+def _strict_text_key_profile() -> bool:
+    global _strict_text_keys
+    if _strict_text_keys is None:
+        lib = F._lib
+        verdict = True
+        for item in (b"\xa1\xf5\x01", b"\xa1\xf4\x01", b"\xa1\xf6\x01",
+                     b"\xa1\x01\x02", b"\xa1\x41\x01\x02"):
+            st = ctypes.c_int(0)
+            doc = lib.yeptris_cbor_decode(item, len(item), STRICT, ctypes.byref(st))
+            if doc:  # this engine admits a non-text key: the gate stays
+                lib.yeptris_document_free(doc)
+                verdict = False
+                break
+        _strict_text_keys = verdict
+    return _strict_text_keys
+
+
 def _json_item(data):
     """The wire route for one data item: STRICT decode (the minimal-
     length + text-key profile — exactly the trees the json round-trip
@@ -124,7 +157,7 @@ def _json_item(data):
         raw = F.read_owned(out, length.value)
     finally:
         F._lib.yeptris_document_free(doc)
-    if _wire_text_key(raw):
+    if not _strict_text_key_profile() and _wire_text_key(raw):
         return _FALLBACK  # a bool/null key rides the wire as text — the walk types it
     try:
         return _json.loads(raw)
@@ -181,6 +214,15 @@ def load_all(data, strict: bool = False) -> list:
     if cb_type is None:
         raise F.YeptrisError("the vendored libyeptris has no CBOR support")
 
+    # the single face's typed-key gate, on the sequence face too: a
+    # bool/null key rides the render as text and json.loads would
+    # answer the TEXT key ('null' — py#220's sequence face); those
+    # items keep the walk. The STRICT profile rejects non-text keys
+    # outright on C v0.6.99+ (yeptris#1773), so under `strict=True`
+    # such an engine needs no gate at all -- the lenient decode and
+    # older engines do.
+    typed_gate = not (strict and _strict_text_key_profile())
+
     @cb_type
     def _cb(_ctx, item, _index):
         try:
@@ -189,12 +231,7 @@ def load_all(data, strict: bool = False) -> list:
                 out = F._lib.yeptris_serialize_json_ex(item, ctypes.byref(length), 1)
                 if out:
                     raw = F.read_owned(out, length.value)
-                    # the single face's typed-key gate, on the sequence
-                    # face too: a bool/null key rides the render as
-                    # text and json.loads would answer the TEXT key
-                    # ('null' — py#220's sequence face); those items
-                    # keep the walk
-                    if not _wire_text_key(raw):
+                    if not typed_gate or not _wire_text_key(raw):
                         try:
                             items.append(_json.loads(raw))
                             return 0
@@ -241,9 +278,10 @@ def dump(value, *, canonical: bool = True) -> bytes:
     _require()
     if F.JSON_SERIALIZE_AVAILABLE and _all_text_keys(value):
         try:
-            wire = _json.dumps(
-                value, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-            ).encode("utf-8")
+            # the shared stdlib-wire encoder (yeptris-py#249): json.dumps
+            # built a JSONEncoder per call AND its C encoder per call --
+            # a fifth of a small item's whole dump
+            wire = _wire_json(value).encode("utf-8")
         except _DEEP_ERRORS:
             wire = None  # datetime/bytes/set/circular/deep: the walk owns them
         if wire is not None:
