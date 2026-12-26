@@ -278,3 +278,89 @@ class TestDumpsRoute:
         monkeypatch.setattr(yjson, "_canonical", None)
         assert yjson.dumps({"a": 1, "b": "x"}) == '{"a":one,"b":"x"}'
         assert yjson._canonical is False
+
+
+class TestWireEncoder:
+    """The dump route's encoder (#249): one JSONEncoder per padding AND
+    one reused _json C encoder object behind it.
+
+    json.dumps builds a JSONEncoder per call, and JSONEncoder.encode()
+    then builds the C encoder per call too. `check_circular` is a public
+    knob that hands the C encoder a NULL marker table -- no dict insert
+    and probe per container, and no state left to reset, so one object
+    serves every call. The probe proves on the LOADED interpreter that
+    the reused object spells every class exactly as the JSONEncoder does;
+    a drift keeps the stdlib route and the bytes never move.
+    """
+
+    CORPUS = (
+        {"a": [0, 1, -2, True, False, None], "b": {"c": {}}, "d": [], "e": ""},
+        {"a": [1, {"b": [2, {"c": {"d": [True, None, "x"]}}]}]},
+        [9223372036854775807, -9223372036854775808, 10 ** 40],
+        ["\"", "\\", "\n", "\r", "\t", "\b", "\f", "\x00", "\x1f", "\x7f"],
+        ["é", "\U0001F600", " ", "", "﻿", "é"],
+        {"k: v, w": "a:b", "[x]": "{y}", "": 0, "\\/": "/"},
+        # the scalar roots JSONEncoder.encode() answers without iterencode
+        "a root", 7, 1.5, None, True, {}, [],
+    )
+
+    @pytest.mark.parametrize("compact", [True, False])
+    def test_wire_encode_is_the_stdlib_wire(self, compact):
+        slow = yjson._WIRE_COMPACT if compact else yjson._WIRE_SPACED
+        for value in self.CORPUS:
+            assert yjson.wire_encode(value, compact) == slow.encode(value), repr(value)[:60]
+
+    def test_the_reused_object_is_in_service(self):
+        # evidence, not a tautology: on a CPython with the _json scanner
+        # the probe hands back TWO live encoders (a pure-Python json, or
+        # one with another _json signature, legitimately answers None)
+        yjson.wire_encode({"probe": 1})  # the probe runs on first use
+        import json.encoder as jenc
+
+        if getattr(jenc, "c_make_encoder", None) is None:
+            assert yjson._FAST_WIRE == (None, None)
+            return
+        assert all(enc is not None for enc in yjson._FAST_WIRE)
+
+    def test_a_drifting_json_keeps_the_stdlib_route(self, monkeypatch):
+        # the probe is the only door: (None, None) means every byte
+        # comes from the JSONEncoder, and they are the same bytes
+        monkeypatch.setattr(yjson, "_FAST_WIRE", (None, None))
+        for value in self.CORPUS:
+            assert yjson.wire_encode(value) == yjson._WIRE_COMPACT.encode(value)
+        for value in ({"a": 1}, [1, 2], "x", None, 1.5):
+            want = yjson._WIRE_COMPACT.encode(value)
+            assert yjson.wire_encode(value) is not None
+            assert yjson.wire_encode(value) == want
+            assert yjson.dumps(value) == want
+
+    def test_the_unencodable_class_still_raises(self):
+        for compact in (True, False):
+            with pytest.raises(TypeError):
+                yjson.wire_encode(object(), compact)
+            with pytest.raises(TypeError):
+                yjson.wire_encode({object(): 1}, compact)
+        # the route hands those to the entry walk, which owns the verdict
+        with pytest.raises(TypeError):
+            yjson.dumps(object())
+        # a class the stdlib encoder refuses but the entry walk has a
+        # form for (a set -- the walk's !!set mapping) keeps its bytes
+        assert yjson.dumps({1, 2}) == yjson._walk_dumps({1, 2}, True)
+
+    def test_a_cycle_lands_on_the_walks_depth_cap(self):
+        # check_circular=False trades ValueError("Circular reference
+        # detected") for RecursionError; the route catches both and the
+        # entry walk's depth cap owns the verdict -- the same error the
+        # JSONEncoder route always ended at
+        cyc = []
+        cyc.append(cyc)
+        with pytest.raises(F.EmitterError, match="nests too deeply"):
+            yjson.dumps(cyc)
+        cyc = {}
+        cyc["self"] = cyc
+        with pytest.raises(F.EmitterError, match="nests too deeply"):
+            yjson.dumps(cyc)
+
+    def test_deep_trees_answer_unchanged(self):
+        for depth in (100, 200, 400):
+            assert yjson.dumps(_nest(depth)) == "[" * depth + "1" + "]" * depth
