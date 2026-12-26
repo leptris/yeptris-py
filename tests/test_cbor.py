@@ -318,3 +318,90 @@ class TestNullKeySentinel:
         must keep the walk's typed keys, not coerce."""
         items = [{None: 1}, {True: 2}, {False: 3}, {"s": "x"}]
         assert cbor.load_all(cbor.dump_all(items)) == items
+
+
+class TestTypedKeyGate:
+    """The wire route's typed-key gate (#249).
+
+    STRICT rejects non-text map keys outright on C v0.6.99+ (yeptris#1773),
+    so a STRICT decode can no longer hand back a tree whose render carries
+    a coerced key -- and the three whole-render scans that used to catch
+    one decided nothing. The gate stays for older engines (probed on the
+    LOADED engine, once per process) and for the LENIENT sequence face.
+    """
+
+    NON_TEXT = (b"\xa1\xf5\x01", b"\xa1\xf4\x01", b"\xa1\xf6\x01",
+                b"\xa1\x01\x02", b"\xa1\x41\x01\x02")
+
+    @staticmethod
+    def _text_map(key: bytes, value: bytes = b"\x01") -> bytes:
+        """One map with a TEXT key: text(<len>) + the word + the value."""
+        assert len(key) < 24
+        return b"\xa1" + bytes([0x60 | len(key)]) + key + value
+
+    def test_the_profile_verdict_is_the_engines(self):
+        import ctypes
+
+        from yeptris import _ffi as F
+
+        # what the probe claims is exactly what the loaded engine does
+        for item in self.NON_TEXT:
+            st = ctypes.c_int(0)
+            doc = F._lib.yeptris_cbor_decode(item, len(item), cbor.STRICT,
+                                             ctypes.byref(st))
+            try:
+                admitted = bool(doc)
+            finally:
+                if doc:
+                    F._lib.yeptris_document_free(doc)
+            assert admitted != cbor._strict_text_key_profile(), item
+
+    def test_a_text_key_named_like_a_word_rides_the_wire_route(self, monkeypatch):
+        # legitimate CBOR: the key IS the text "true"/"false"/"null" --
+        # the STRICT profile admits it, and json.loads answers the text key
+        # (the render scans used to send every one of them to the walk)
+        calls = []
+        real = cbor._json.loads
+
+        def counting(raw, *a, **kw):
+            calls.append(raw)
+            return real(raw, *a, **kw)
+
+        monkeypatch.setattr(cbor._json, "loads", counting)
+        for word in (b"true", b"false", b"null"):
+            raw = self._text_map(word)
+            assert cbor.load(raw) == {word.decode(): 1}
+            assert cbor.load(raw, strict=True) == {word.decode(): 1}
+        assert len(calls) == 6  # every one answered by the wire route
+
+    def test_typed_keys_still_never_take_the_wire_route(self, monkeypatch):
+        # the probe being TRUE buys nothing for a typed key: the STRICT
+        # decode itself refuses the item, and the walk types the key
+        for raw, want in ((b"\xa1\xf5\x01", {True: 1}),
+                          (b"\xa1\xf4\x01", {False: 1}),
+                          (b"\xa1\xf6\x01", {None: 1}),
+                          (b"\xa1\x01\x02", {1: 2}),
+                          # a byte-string key renders as the walk's
+                          # diagnostic text (pinned: not a text key)
+                          (b"\xa1\x41\x01\x02", {"h'01'": 2})):
+            assert cbor.load(raw) == want
+        for want in ({True: 1}, {None: 1}, {1: 2}):
+            assert cbor.dump(want) == _walk_bytes(want)
+
+    def test_the_old_engine_keeps_the_render_gate(self, monkeypatch):
+        # an engine whose STRICT profile admits a bool/null key: the
+        # render carries the word as text and the walk types the key
+        monkeypatch.setattr(cbor, "_strict_text_keys", False)
+        assert cbor.load(b"\xa1\xf5\x01") == {True: 1}
+        assert cbor.load(b"\xa1\xf6\x01") == {None: 1}
+        assert cbor.load(self._text_map(b"true")) == {"true": 1}
+
+    def test_the_sequence_face_gates_a_lenient_typed_key(self):
+        # load_all decodes LENIENTLY by default: the gate is the only
+        # thing standing between a bool/null key and its text coercion
+        assert cbor.load_all(b"\xa1\xf6\x01\xa1\xf5\x02") == [
+            {None: 1}, {True: 2}]
+        with pytest.raises(Exception):  # STRICT refuses the typed key
+            cbor.load_all(b"\xa1\xf6\x01\xa1\xf5\x02", strict=True)
+        assert cbor.load_all(self._text_map(b"null") + self._text_map(b"true")) == [
+            {"null": 1}, {"true": 1}]

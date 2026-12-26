@@ -191,9 +191,12 @@ Infinity constant quirk) with two engines behind one contract:
 
 - **native** — the opt-in extension `ext/yeptris_native.c`: a fused
   scan-kernel descent over libyeptris (the same shape as the Ruby
-  binding's materializer), with a 1024-slot interned-free key cache.
-  Build it with `YEPTRIS_LIB_PATH` + `YEPTRIS_SRC` set
-  (`python3 setup.py build_ext --inplace`); CI builds and gates it.
+  binding's materializer), with an interned-free key cache sized to the
+  document (len/8 slots, a power of two, clamped to 1024 — the fixed
+  1024-slot table was 72 KiB zeroed and walked on every parse, 1.4 µs
+  of a 142 B document's 2.6 µs). Build it with `YEPTRIS_LIB_PATH` +
+  `YEPTRIS_SRC` set (`python3 setup.py build_ext --inplace`); CI builds
+  and gates it.
 - **strict-ffi** — the default pure path: `yeptris_parse_json` is
   the validator gate, then the columnar value walk converts under
   JSON rules. No C extension, correct everywhere.
@@ -206,8 +209,8 @@ long strings 0.85x, unique-key maps 0.95x. The previous pure walk
 was ~15x BEHIND — the fused materializer is the entire gap.
 
 `yeptris.json.dumps` is ctypes-only (the native materializer is a
-`loads` face): CPython's own C encoder writes the wire — it IS this
-route's floor, the encode alone times at `json.dumps` — and the engine
+`loads` face): CPython's own C encoder writes the wire — the stdlib wire
+IS this route's floor — and the engine
 round trip behind the canonical bytes (#141 quoting, #651 floats) runs
 only where it changes bytes. When the wire carries no float and the
 engine accepts it, the wire already is the canonical text: the strict
@@ -215,8 +218,20 @@ tape's own number classification says so exactly, and a once-per-process
 probe proves on the loaded engine that every other class spells the
 same. That took the dump lane from 0.36x / 0.63x / 0.72x to
 0.83x / 0.71x / 0.84x of `json.dumps` on the audit's 142 B / 185 KB /
-2.3 MB documents (engine v0.6.112); what remains is the ceiling itself
-— beating the incumbent's encoder from ctypes means a C extension.
+2.3 MB documents (engine v0.6.112).
+
+yeptris-py#249 then took the encoder's own fixed cost out — `json.dumps`
+is not the floor, the ENCODE is: the function builds a `JSONEncoder` per
+call and a `_json` C encoder per call, and its circular-reference marker
+table costs a dict insert and probe per container. `check_circular` is a
+public knob that hands the C encoder a NULL table, which leaves nothing
+to reset, so ONE reused C encoder object (probe-verified on the loaded
+CPython — any drift keeps the stdlib route and the bytes cannot move)
+serves every call. Measured on the same documents (process CPU time,
+interleaved pairs): the dump alone 1.20-1.26x at 186 KB / 2.3 MB, 1.75x
+at 142 B; the whole `dumps(loads())` generation 1.10-1.11x at 186 KB /
+2.3 MB and 1.93x at 142 B. What remains is the C encoder's own walk —
+beating THAT from ctypes means replacing the encoder, a C extension.
 `benchmark/json_dump_profile.py` is the dump referee
 (order-alternating interleave, process CPU time; ungated — the ceiling
 is stated, not enforced).
