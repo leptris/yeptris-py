@@ -45,6 +45,7 @@ typedef struct {
     int depth;
     int err;    /* 0 ok, -1 memory (Python error set), -2 syntax */
     size_t errpos;
+    uint32_t kmask; /* slots - 1: the table is sized to the document */
     kcent kc[YEP_KC];
 } jp;
 
@@ -73,7 +74,7 @@ static uint64_t jp_hash(const char* sp, size_t sl) {
 
 static PyObject* jp_cached(jp* j, const char* sp, size_t sl) {
     uint64_t h = jp_hash(sp, sl);
-    kcent* e = &j->kc[(uint32_t)(h & (YEP_KC - 1))];
+    kcent* e = &j->kc[(uint32_t)(h & j->kmask)];
     if (e->key != NULL && e->h == h && e->len == (uint32_t)sl &&
         memcmp(e->cp, sp, sl) == 0) {
         Py_INCREF(e->key);
@@ -281,8 +282,23 @@ static PyObject* jp_value(jp* j) {
 }
 
 static void jp_release(jp* j) {
-    for (int k = 0; k < YEP_KC; k++) Py_XDECREF(j->kc[k].key);
+    for (uint32_t k = 0; k <= j->kmask; k++) Py_XDECREF(j->kc[k].key);
     free(j->scratch);
+}
+
+/* The table is sized to the document (#249): a slot can only be claimed
+ * by a key, and the shortest key the grammar admits costs four bytes of
+ * wire ('"k",' or '"k":'), so len/8 slots cover any document's distinct
+ * keys with room for the hash's collisions. The full 1024-slot table is
+ * 72 KiB — zeroing it and walking it again on release was ~1.3 us on
+ * EVERY parse, 3x the whole materialization of a 142-byte document
+ * (measured: loads('{}') 1.36 us, msgspec 0.10 us). Slots stay a power
+ * of two so the mask is the only arithmetic. */
+static uint32_t jp_slots(size_t len) {
+    size_t want = len >> 3;
+    uint32_t slots = 16;
+    while ((size_t)slots < want && slots < YEP_KC) slots <<= 1;
+    return slots;
 }
 
 static PyObject* loads_error(jp* j, const char* data, Py_ssize_t dlen) {
@@ -318,7 +334,13 @@ static PyObject* py_loads(PyObject* self, PyObject* args) {
         return NULL;
     }
     jp j;
-    memset(&j, 0, sizeof(j));
+    j.kmask = jp_slots((size_t)dlen) - 1;
+    memset(j.kc, 0, ((size_t)j.kmask + 1) * sizeof(kcent));
+    j.scratch = NULL;
+    j.scratch_cap = 0;
+    j.depth = 0;
+    j.err = 0;
+    j.errpos = 0;
     j.p = data;
     j.len = (size_t)dlen;
     j.i = 0;
