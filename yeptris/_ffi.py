@@ -221,6 +221,19 @@ _lib.yeptris_recorder_arena.restype = _u8p  # the arena is NOT NUL-terminated:
 # materializes wrong) or scan past the buffer when there is none
 _lib.yeptris_recorder_free.argtypes = [_p]
 
+# The recorder's own status/position accessor (events.h; C 0.6.57+):
+# the chunked route's verdict + 1-based position. Feature-detected —
+# older engines carry the recorder without it; yeptris.events.Feed
+# falls back to the feed's return code and no position there.
+RECORDER_STATUS_AVAILABLE = False
+try:
+    _lib.yeptris_recorder_status.argtypes = [
+        _p, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+    _lib.yeptris_recorder_status.restype = ctypes.c_int
+    RECORDER_STATUS_AVAILABLE = True
+except AttributeError:
+    pass
+
 _lib.yeptris_last_error.argtypes = [ctypes.POINTER(ctypes.c_uint32),
                                     ctypes.POINTER(ctypes.c_uint32)]
 _lib.yeptris_last_error.restype = ctypes.c_char_p

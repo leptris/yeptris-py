@@ -161,6 +161,52 @@ for slice_ in yeptris.events.iterparse("a: 1\n---\nb: 2\n"):
 The engine's schema face (JSON Schema draft 2020-12, one-shot and
 compiled) is `yeptris.yaml`'s Validation section above.
 
+## Streaming / async
+
+The chunk faces (issue #253) over the engine's recorder: feed bytes at
+ANY split point and drain each document's events as it closes, or read
+a stream in chunks with the async generators. Pure asyncio, no
+threads; one parse — the events and documents are the one-shot faces'
+(identical for every chunk split).
+
+```python
+# needs libyeptris >= 0.6.19
+import asyncio
+import yeptris
+import yeptris.events as events
+
+stream = b"a: 1\n---\nb: 2\n"
+
+# 1. the sync chunk feeder (events.Feed): feed any byte split, drain
+#    the events of the documents each chunk closed, then finish()
+with events.Feed() as feed:
+    got = []
+    for i in range(0, len(stream), 5):
+        got.extend(feed.feed(stream[i:i + 5]))
+    got.extend(feed.finish())
+[e.value for e in got if e.kind == "scalar"]   # ['a', '1', 'b', '2']
+
+# 2. the async generators: a stream read in chunks (an async file object
+#    with `await stream.read(n)`, any async iterable of bytes, a sync
+#    file, or a buffer); each yielded document/slice is the sync face's
+async def main():
+    docs = [d async for d in yeptris.load_all_async(stream)]
+    slices = [s async for s in events.aiterparse(stream)]
+    return docs, slices
+
+docs, slices = asyncio.run(main())
+docs            # [{'a': 1}, {'b': 2}] — safe_load_all's documents
+len(slices)     # 3: [stream_start, doc one], doc two, [stream_end]
+```
+
+`yeptris.yaml.safe_load_all_async` is the same generator under the
+PyYAML-facing name. The chunked route inherits the engine's encoding
+gate: UTF-16/32 input raises `ReaderError` exactly as `load_all` does
+(`events.aiterparse` carries the incremental head transcode, following
+`iterparse`). A rejected document raises the stage error at the
+engine's `line:col`; the recorder is freed on every exit path
+(generator close and `CancelledError` included).
+
 ## Design
 
 One parse, one bulk drain: the record array and string arena are

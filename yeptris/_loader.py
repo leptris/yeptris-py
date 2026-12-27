@@ -16,8 +16,12 @@ import datetime as _dt
 import io
 import struct
 import re
+from typing import Any, AsyncIterator
 
 from . import _ffi as F
+from ._stream import DEFAULT_CHUNK as _DEFAULT_CHUNK
+from ._stream import StreamLike, achunks
+from .events import Feed
 
 _RECORD = F._RECORD
 
@@ -703,7 +707,16 @@ def load_all_columns(yaml, schema: int = F.SCHEMA_11_COMPAT):
 def load_all(yaml, schema: int = F.SCHEMA_11_COMPAT):
     """Every document in the stream, in order."""
     records, arena = F.drain(_as_bytes(yaml), schema)
+    return _walk_records(records, arena)
 
+
+def _walk_records(records: bytes, arena: bytes) -> list:
+    """The record-walk constructor — the typing SSOT shared by
+    ``load_all`` and the chunk feeds (``events.Feed`` /
+    ``load_all_async``). One document stream's records + arena in,
+    the document list out: the two bulk buffers are plain bytes (a
+    drain copy, or one feed chunk's drained copy), so the walk holds
+    no engine handle and survives the recorder's free."""
     docs: list = []
     stack: list = []
     pending_key: list = [_NO_KEY]  # key awaiting its value, per open map
@@ -1036,6 +1049,61 @@ def load(yaml, schema: int = F.SCHEMA_11_COMPAT):
     """The first document of the stream, or None when empty."""
     docs = _load_all_fast(yaml, schema)
     return docs[0] if docs else None
+
+
+async def load_all_async(stream: StreamLike, *,
+                         schema: int = F.SCHEMA_11_COMPAT,
+                         chunk_size: int = _DEFAULT_CHUNK) -> AsyncIterator[Any]:
+    """Async twin of :func:`load_all` (issue #253): read ``stream`` in
+    chunks and yield every document as the chunk that closes it
+    arrives — memory bounded by the largest document, never the
+    stream.
+
+    ``stream`` may be an async file object (``await stream.read(n)``),
+    any async iterable of byte chunks, a sync file-like, or an
+    in-memory buffer (``yeptris._stream`` has the full table); pure
+    asyncio, no threads. ``chunk_size`` bounds one read.
+
+    Document identity: every document is the value ``load_all`` /
+    ``yaml.safe_load_all`` answer over the whole stream — the SAME
+    record walk materializes both (``_walk_records``, one typing SSOT)
+    — for EVERY chunk split point: the recorder's records are
+    document-aligned (a document parses once its closing marker or the
+    final flush arrives), so anchors, merge keys and typing never see
+    a chunk boundary.
+
+    Error law: a rejected stream raises the same stage error ``load_all``
+    does, at the same engine line:col (both ride the recorder). The
+    documents EARLIER chunks already closed have been yielded by then —
+    the one streaming divergence from the bulk drain, which raises
+    before its first document. UTF-16/32 input raises ReaderError
+    exactly as ``load_all`` does (the engine's chunked-route encoding
+    gate; ``yeptris.events.aiterparse`` carries the incremental
+    transcode for the event stream).
+
+    The recorder is freed on EVERY exit path — generator close and
+    ``CancelledError`` included: the cleanup is synchronous inside a
+    ``finally``."""
+    feed = Feed(schema)
+    try:
+        async for chunk in achunks(stream, chunk_size):
+            records, arena = feed._step(chunk, False)
+            if feed._err is not None:
+                raise feed._err
+            for doc in _walk_records(records, arena):
+                yield doc
+        records, arena = feed._step(b"", True)
+        if feed._err is not None:
+            raise feed._err
+        for doc in _walk_records(records, arena):
+            yield doc
+    finally:
+        feed.close()
+
+
+# the PyYAML-facing name for the same generator (yaml.safe_load_all's
+# async twin; one implementation, two spellings — the yaml module's law)
+safe_load_all_async = load_all_async
 
 
 def each_document(yaml, schema: int = F.SCHEMA_11_COMPAT, max_depth: int = 0):
