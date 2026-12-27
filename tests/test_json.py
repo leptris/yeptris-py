@@ -65,6 +65,25 @@ def test_rejects_like_stdlib(name, fn, text):
         fn(text)
 
 
+def test_native_error_doc_survives_the_input_buffer():
+    """The native loads() keeps the str door's UTF-8 buffer alive through
+    the trailing-content check and the error-document copy: releasing it
+    before those reads was a heap use-after-free (garbled
+    JSONDecodeError.doc and wrong trailing-space verdicts under
+    PYTHONMALLOC=debug)."""
+    ext = yjson._ext
+    if ext is None:
+        pytest.skip("native extension not built")
+    assert ext.loads('{"a": 1}  ') == {"a": 1}
+    assert ext.loads('[1, 2]   ') == [1, 2]
+    with pytest.raises(json.JSONDecodeError) as ei:
+        ext.loads('{"a": [1, 2]')
+    assert ei.value.doc == '{"a": [1, 2]'
+    with pytest.raises(json.JSONDecodeError) as ei2:
+        ext.loads('1 x')
+    assert ei2.value.doc == '1 x'
+
+
 @pytest.mark.parametrize("name,fn", _engines())
 def test_types(name, fn):
     v = fn('{"i": 1, "f": 1.5, "big": 99999999999999999999999, "s": "x"}')
