@@ -345,7 +345,6 @@ static PyObject* py_loads(PyObject* self, PyObject* args) {
     j.len = (size_t)dlen;
     j.i = 0;
     PyObject* v = jp_value(&j);
-    Py_XDECREF(keepalive); /* the parse never retains the input buffer */
     if (v != NULL) {
         jp_ws(&j);
         if (j.i != (size_t)dlen) {
@@ -356,14 +355,22 @@ static PyObject* py_loads(PyObject* self, PyObject* args) {
         }
     }
     if (v == NULL) {
+        /* `data` still points into `keepalive` (the str door's UTF-8
+         * bytes): loads_error copies the document text out of it, so
+         * the buffer must outlive that read — releasing it before was
+         * a use-after-free on every str-input error path, and on the
+         * trailing-content check above (the freed block's bytes are
+         * whatever the allocator left there). */
         PyObject* exc = loads_error(&j, data, dlen);
         jp_release(&j);
+        Py_XDECREF(keepalive); /* the parse never retains the input buffer */
         if (exc == NULL) return NULL;
         PyErr_SetObject(JSONDecodeError, exc);
         Py_DECREF(exc);
         return NULL;
     }
     jp_release(&j);
+    Py_XDECREF(keepalive); /* the parse never retains the input buffer */
     return v;
 }
 
