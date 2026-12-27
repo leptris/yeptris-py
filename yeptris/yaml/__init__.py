@@ -51,6 +51,7 @@ from .._errors import (  # noqa: F401 — the taxonomy, re-exported
 )
 from .._loader import _as_bytes
 from .._loader import load_all as _load_all
+from .._loader import load_all_async as _load_all_async
 from .._validate import (  # noqa: F401 — the validation face
     Diagnostic,
     Schema,
@@ -61,8 +62,10 @@ from .._validate import (  # noqa: F401 — the validation face
 from .._loader import each_document as _each_document
 
 __all__ = [
-    "safe_load", "safe_load_all", "safe_dump", "safe_dump_all",
-    "load", "load_all", "dump", "dump_all", "each_document",
+    "safe_load", "safe_load_all", "safe_load_all_async",
+    "safe_dump", "safe_dump_all",
+    "load", "load_all", "load_all_async", "dump", "dump_all",
+    "each_document",
     "YAMLError", "MarkedYAMLError", "MarkedYAMLFError",
     "ReaderError", "ScannerError", "ParserError", "ComposerError",
     "ConstructorError", "RepresenterError", "EmitterError",
@@ -126,6 +129,14 @@ def safe_load_all(stream, *, json_schema=None, validate=False):
     if diags:
         raise _validation_error(diags)
     yield from _load_all(data)
+
+
+# The async stream face (issue #253): the same generator under its
+# PyYAML-facing name — `async for doc in yaml.safe_load_all_async(stream)`
+# yields the documents `yaml.safe_load_all(stream)` yields, read in
+# chunks (see yeptris._loader.load_all_async for the contract).
+safe_load_all_async = _load_all_async
+load_all_async = _load_all_async
 
 
 def each_document(stream, *, schema=_F.SCHEMA_11_COMPAT, max_depth=0):

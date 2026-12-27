@@ -21,6 +21,7 @@ from ._errors import (  # noqa: F401 — the taxonomy, at package level too
 )
 from ._dumper import dump, dump_all
 from ._loader import load, load_all
+from ._loader import load_all_async, safe_load_all_async
 from ._validate import Schema  # noqa: F401 — the compiled JSON-Schema
 # economy's class, at package level (#209); the full face (compile_schema,
 # validate, Diagnostic, ...) rides the `yeptris.schema` submodule
@@ -44,7 +45,8 @@ except Exception:  # pragma: no cover - metadata always present when installed
     __version__ = "0.0.0"
 
 __all__ = [
-    "load", "load_all", "dump", "dump_all",
+    "load", "load_all", "load_all_async", "safe_load_all_async",
+    "dump", "dump_all",
     "Schema",
     "YeptrisError", "ParseError",
     "YAMLError", "MarkedYAMLError", "ValidationError",
