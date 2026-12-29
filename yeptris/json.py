@@ -339,18 +339,100 @@ def _probe_fast_wire():
     return pair
 
 
-def wire_encode(obj, compact: bool = True) -> str:
-    """The stdlib C encoder's wire for one Python value -- the dump
-    route's floor, reached without constructing an encoder per call.
-    Raises exactly what :meth:`json.JSONEncoder.encode` raises."""
+# The native wire encoder (yeptris._native.wire_encode / wire_encode_ex,
+# #249): the same walk into ONE byte buffer instead of the _json chunk
+# iterator. _UNPROBED until the loaded interpreter is asked; then the
+# bound wire_encode_ex (its `(wire, has_float)` is the dumps gate's
+# door), or None when the extension predates it or drifts from the
+# JSONEncoder's bytes.
+_UNPROBED = object()
+_NATIVE_WIRE = _UNPROBED
+
+
+def _contains_float(value) -> bool:
+    """Does the value carry a float (the dumps gate's float verdict)? A
+    probe helper: walks the probe classes only."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, float):
+            return True
+        if type(v) is dict:
+            stack.extend(v.values())
+        elif type(v) is list or type(v) is tuple:
+            stack.extend(v)
+    return False
+
+
+def _probe_native_wire():
+    """Trust-then-verify ON THE LOADED INTERPRETER: the extension's wire
+    encoder must spell every probe class -- both paddings, the scalar
+    roots, escapes, controls, non-ASCII, floats -- exactly as the
+    JSONEncoder does, its float verdict must match the probe classes,
+    and it must answer None (the stdlib route) for the unencodable
+    class. A drift, or an extension without both doors, keeps the
+    stdlib route and the bytes never move."""
+    global _NATIVE_WIRE
+    fn = getattr(_ext, "wire_encode", None) if _ext is not None else None
+    ex = getattr(_ext, "wire_encode_ex", None) if _ext is not None else None
+    ok = fn is not None and ex is not None
+    if ok:
+        extra = ("\x00\x01\x1f\"\\", "\x7fé\U0001F600", -0.0, 1e-05,
+                 1e16, 0.1, [0.5], {"f": -2.5},
+                 {"a" * 3: [{"b": {}}, []]},
+                 [True, False, None, 0, -1, 2 ** 64, -(10 ** 40)])
+        for compact, slow in ((True, _WIRE_COMPACT), (False, _WIRE_SPACED)):
+            for value in _PROBE_WIRE + extra:
+                want = slow.encode(value)  # every probe class encodes
+                got = fn(value, compact)
+                # None = "the stdlib route owns this one" -- only a wire
+                # that DIFFERS from the JSONEncoder's is a drift
+                if got is not None and got != want:
+                    ok = False
+                    break
+                pair = ex(value, compact)
+                if want is not None and (
+                        pair is None or pair[0] != want
+                        or pair[1] != _contains_float(value)):
+                    ok = False
+                    break
+            if not ok:
+                break
+        if ok and (fn(object(), True) is not None
+                   or ex(object(), True) is not None
+                   or fn({object(): 1}, True) is not None
+                   or ex({object(): 1}, True) is not None):
+            ok = False
+    _NATIVE_WIRE = ex if ok else None
+    return _NATIVE_WIRE
+
+
+def _wire_encode_pair(obj, compact: bool = True):
+    """`(wire, has_float)`: the stdlib wire and, when the native
+    encoder answered, its float verdict (None when the stdlib route
+    answered -- the gate then asks the tape)."""
     global _FAST_WIRE
     fast = _FAST_WIRE
     if fast is None:
         fast = _FAST_WIRE = _probe_fast_wire()
+    native = _NATIVE_WIRE
+    if native is _UNPROBED:
+        native = _probe_native_wire()
+    if native is not None:
+        pair = native(obj, compact)
+        if pair is not None:
+            return pair
     enc = fast[0 if compact else 1]
     if enc is not None:
-        return "".join(enc(obj, 0))
-    return (_WIRE_COMPACT if compact else _WIRE_SPACED).encode(obj)
+        return "".join(enc(obj, 0)), None
+    return (_WIRE_COMPACT if compact else _WIRE_SPACED).encode(obj), None
+
+
+def wire_encode(obj, compact: bool = True) -> str:
+    """The stdlib C encoder's wire for one Python value -- the dump
+    route's floor, reached without constructing an encoder per call.
+    Raises exactly what :meth:`json.JSONEncoder.encode` raises."""
+    return _wire_encode_pair(obj, compact)[0]
 
 
 def dumps(obj, *, compact: bool = True) -> str:
@@ -378,11 +460,11 @@ def dumps(obj, *, compact: bool = True) -> str:
     """
     if F.JSON_SERIALIZE_AVAILABLE:
         try:
-            wire = wire_encode(obj, compact)
+            wire, has_float = _wire_encode_pair(obj, compact)
         except (TypeError, ValueError, RecursionError):
             wire = None  # the entry walk owns the unsupported cases
         if wire is not None:
-            if _wire_is_canonical(wire):
+            if _wire_is_canonical(wire, has_float):
                 return wire
             try:
                 out = _engine_json(wire.encode("utf-8"), compact)
@@ -494,12 +576,22 @@ def _engine_accepts(data: bytes) -> bool:
     return st == F.OK
 
 
-def _wire_is_canonical(wire: str) -> bool:
-    """True when the engine's route would hand back this exact text."""
+def _wire_is_canonical(wire: str, has_float=None) -> bool:
+    """True when the engine's route would hand back this exact text.
+
+    `has_float` is the native encoder's float verdict for THIS wire
+    (the dumps route): True answers False at once (a float's canonical
+    spelling may differ from CPython's repr), and a small wire's False
+    skips the member scans -- the encoder proved no float token is in
+    the text. Above the small-wire line the tape stays the oracle: its
+    parse is also the engine's structural refusal (the depth bound, the
+    key bound), which a float-free verdict alone cannot settle."""
     global _canonical
     if _canonical is None:
         _canonical = _probe_canonical()
     if not _canonical:
+        return False
+    if has_float:
         return False
     small = len(wire) <= _SMALL_WIRE
     if small:
@@ -508,6 +600,8 @@ def _wire_is_canonical(wire: str) -> bool:
                 wire.encode("utf-8")  # a lone surrogate is not text
             except UnicodeEncodeError:
                 return False
+        if has_float is False:
+            return True
         if not ("." in wire and _RX_FRACTION.search(wire)
                 or "e-" in wire or "e+" in wire):
             return True
