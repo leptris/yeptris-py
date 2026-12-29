@@ -143,7 +143,30 @@ async def _aiter_chunks(chunks):
         yield c
 
 
+_LOOP_OK = None
+
+
+def _loop_available():
+    """asyncio's selector event loop builds its self-pipe from one
+    socketpair(AF_UNIX) call. The manylinux2014 i686 container refuses
+    that call (ENOSYS), so the async tests cannot construct a loop
+    there; they skip while the sync Feed tests in this module still
+    run."""
+    global _LOOP_OK
+    if _LOOP_OK is None:
+        try:
+            asyncio.new_event_loop().close()
+            _LOOP_OK = True
+        except OSError:
+            _LOOP_OK = False
+    return _LOOP_OK
+
+
 def run(coro):
+    if not _loop_available():
+        coro.close()
+        pytest.skip("asyncio event loop unavailable: socketpair(AF_UNIX) "
+                    "raises ENOSYS in this environment (manylinux2014 i686)")
     return asyncio.run(coro)
 
 
