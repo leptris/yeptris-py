@@ -95,7 +95,7 @@ jobs:
             for a in arm64 x86_64; do
               cmake -B "libyeptris-src/build-$a" -S libyeptris-src -G Ninja \
                 -DCMAKE_OSX_ARCHITECTURES="$a" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-                -DCMAKE_BUILD_TYPE=Release -DYEPTRIS_BUILD_TESTING=OFF \
+                -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
                 -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
               cmake --build "libyeptris-src/build-$a"
             done
@@ -113,12 +113,12 @@ jobs:
             fi
             cmake -B libyeptris-src/build -S libyeptris-src \
               $WIN_ARCH_FLAGS \
-              -DYEPTRIS_BUILD_TESTING=OFF \
+              -DBUILD_TESTING=OFF \
               -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
             cmake --build libyeptris-src/build --config Release
           else
             cmake -B libyeptris-src/build -S libyeptris-src -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release -DYEPTRIS_BUILD_TESTING=OFF \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
               -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
             cmake --build libyeptris-src/build
           fi
