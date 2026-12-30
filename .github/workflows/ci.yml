@@ -64,7 +64,7 @@ jobs:
         shell: bash
         run: |
           cmake -B libyeptris-src/build -S libyeptris-src \
-            -DYEPTRIS_BUILD_TESTING=OFF \
+            -DBUILD_TESTING=OFF \
             -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
           cmake --build libyeptris-src/build --config Release
           # (ls ... || true): one unmatched glob makes ls exit 2 and
@@ -81,7 +81,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cmake -B libyeptris-src/build -S libyeptris-src -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DYEPTRIS_BUILD_TESTING=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
             -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
           cmake --build libyeptris-src/build
 
@@ -169,7 +169,7 @@ jobs:
         shell: bash
         run: |
           cmake -B libyeptris-src/build -S libyeptris-src \
-            -DYEPTRIS_BUILD_TESTING=OFF \
+            -DBUILD_TESTING=OFF \
             -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
           cmake --build libyeptris-src/build --config Release
           # (ls ... || true): one unmatched glob makes ls exit 2 and
@@ -185,7 +185,7 @@ jobs:
       - name: Build shared library and the native engine
         run: |
           cmake -B libyeptris-src/build -S libyeptris-src -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DYEPTRIS_BUILD_TESTING=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
             -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
           cmake --build libyeptris-src/build
           if [ "$(uname -s)" = "Darwin" ]; then
