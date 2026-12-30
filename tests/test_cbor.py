@@ -232,11 +232,15 @@ def test_walk_key_resolutions_fixed_on_the_wire_route():
     assert cbor.load(cbor.dump({"k": "y"})) == {"k": "y"}
 
 
-def test_non_finite_float_wire_stays_text_like_the_walk():
-    """The decode renders bare inf/nan as the walk's diagnostic text —
-    the wire route declines at loads and the walk's verdict stands."""
-    assert cbor.load(b"\xf9\x7c\x00") == "Infinity"
-    assert cbor.load(b"\xf9\x7e\x00") == "NaN"
+def test_non_finite_float_loads_as_the_engine_words():
+    """The decode renders bare inf/nan as the walk's diagnostic text; the
+    wire route's JSON image spells a non-finite float as the engine's
+    quoted word (C v0.6.125: ".inf" / "-.inf" / ".nan" — never the bare
+    invalid-JSON words), so the loads answer that word, the same spelling
+    the JSON face gives a YAML .inf."""
+    assert cbor.load(b"\xf9\x7c\x00") == ".inf"
+    assert cbor.load(b"\xf9\xfc\x00") == "-.inf"
+    assert cbor.load(b"\xf9\x7e\x00") == ".nan"
 
 
 def test_byte_strings_load_as_the_walk_rendered_them():

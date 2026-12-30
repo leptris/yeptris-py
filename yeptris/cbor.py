@@ -140,11 +140,13 @@ def _json_item(data):
     scan. Returns _FALLBACK when any stage declines: typed keys (the
     STRICT verdict — it rejects int/float/bstr keys; the bool/null
     keys it still accepts render as "true"/"false"/"null" text on the
-    wire, so their presence on the wire declines the item), non-finite
-    floats (the render writes them bare; json.loads raises ValueError),
-    or byte strings carrying non-UTF-8 bytes (both routes raise
-    UnicodeDecodeError — the wire route at the loads, the walk at the
-    YAML text decode)."""
+    wire, so their presence on the wire declines the item), byte strings
+    carrying non-UTF-8 bytes (both routes raise UnicodeDecodeError — the
+    wire route at the loads, the walk at the YAML text decode), or an
+    engine whose JSON render writes non-finite floats bare (older engines:
+    json.loads raises ValueError, the walk's diagnostic text stands). A
+    non-finite float on C v0.6.125+ renders as the quoted engine word
+    (".inf" / "-.inf" / ".nan") and loads as that string."""
     st = ctypes.c_int(0)
     doc = F._lib.yeptris_cbor_decode(data, len(data), STRICT, ctypes.byref(st))
     if not doc:
@@ -236,7 +238,7 @@ def load_all(data, strict: bool = False) -> list:
                             items.append(_json.loads(raw))
                             return 0
                         except (ValueError, RecursionError):
-                            pass  # bare inf/nan wire: ride the walk
+                            pass  # older engines' bare inf/nan wire: ride the walk
             items.append(_yaml_item(item))
         except Exception as e:  # noqa: BLE001 — aborts the C iteration
             pending.append(e)
