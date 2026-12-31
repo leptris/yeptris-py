@@ -383,3 +383,58 @@ class TestWireEncoder:
     def test_deep_trees_answer_unchanged(self):
         for depth in (100, 200, 400):
             assert yjson.dumps(_nest(depth)) == "[" * depth + "1" + "]" * depth
+
+
+class TestNativeEntries:
+    """The bound C entries (#249): when the extension carries
+    json_loads/json_dumps, yeptris.json.loads/dumps ARE the extension
+    functions -- no Python frame on the hot path. The hook form, the
+    declined trees and the probes call back into the module; the
+    extension-free path keeps its own functions."""
+
+    @staticmethod
+    def _bound():
+        if yjson._ext is None or getattr(yjson._ext, "json_loads", None) is None:
+            pytest.skip("the native extension predates the bound entries")
+
+    def test_the_bound_entries_are_the_c_entry_points(self):
+        self._bound()
+        assert yjson.loads is yjson._ext.json_loads
+        assert yjson.dumps is yjson._ext.json_dumps
+
+    def test_the_bound_loads_keeps_the_signature(self):
+        self._bound()
+        assert yjson.loads(s='{"a": 2}') == {"a": 2}
+        assert yjson.loads('{"a": 1.5}', parse_float=str) == {"a": "1.5"}
+        assert yjson.loads('{"a": 1}', parse_int=str) == {"a": "1"}
+        assert yjson.loads('{"a": NaN}', parse_constant=lambda c: "C") == {"a": "C"}
+        assert yjson.loads('{"a": 1}', object_hook=lambda d: list(d)) == ["a"]
+        assert yjson.loads('{"a": 1, "b": 2}',
+                           object_pairs_hook=lambda p: dict(reversed(p))) == {"b": 2, "a": 1}
+        # explicit Nones are the default: the native path answers
+        assert yjson.loads('{"a": 1}', parse_float=None, parse_int=None,
+                           parse_constant=None, object_hook=None,
+                           object_pairs_hook=None) == {"a": 1}
+        with pytest.raises(TypeError):
+            yjson.loads()
+        with pytest.raises(TypeError):
+            yjson.loads("{}", "{}")
+        with pytest.raises(json.JSONDecodeError):
+            yjson.loads('[1,]')
+
+    def test_the_bound_dumps_keeps_the_signature(self):
+        self._bound()
+        assert yjson.dumps(obj={"a": 1}) == '{"a":1}'
+        assert yjson.dumps({"a": 1}, compact=False) == '{"a": 1}'
+        assert yjson.dumps(compact=True, obj=[1, 2]) == "[1,2]"
+        assert yjson.dumps({"a": 1.5}) == '{"a":1.5}'
+        assert yjson.dumps({"a": 1e-05}) == '{"a":0.00001}'
+        with pytest.raises(TypeError):
+            yjson.dumps()
+        with pytest.raises(TypeError):
+            yjson.dumps(object())
+        with pytest.raises(UnicodeEncodeError):
+            yjson.dumps({"a": "\ud800"})
+        # the declined tree answers through the stdlib route, bytes unchanged
+        assert yjson.dumps({1, 2}) == yjson._walk_dumps({1, 2}, True)
+        assert yjson.dumps(float("nan")) == yjson._walk_dumps(float("nan"), True)

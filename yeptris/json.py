@@ -21,6 +21,7 @@ import ctypes
 import json as _stdlib_json
 import re
 import struct
+import sys
 from json import JSONDecodeError  # noqa: F401 — the surface's error type
 
 # _ffi FIRST: it eagerly loads the vendored libyeptris by absolute
@@ -157,13 +158,20 @@ def _fallback_loads(s):
         raise JSONDecodeError("invalid JSON", "", e.pos) from None
 
 
+def _hooks_loads(s, parse_float=None, parse_int=None, parse_constant=None,
+                 object_hook=None, object_pairs_hook=None):
+    """The hook form of loads(): the stdlib machinery owns every hook."""
+    return _stdlib_json.loads(
+        s, parse_float=parse_float, parse_int=parse_int,
+        parse_constant=parse_constant, object_hook=object_hook,
+        object_pairs_hook=object_pairs_hook)
+
+
 def loads(s, *, parse_float=None, parse_int=None, parse_constant=None,
           object_hook=None, object_pairs_hook=None):
     if parse_float or parse_int or parse_constant or object_hook or object_pairs_hook:
-        return _stdlib_json.loads(
-            s, parse_float=parse_float, parse_int=parse_int,
-            parse_constant=parse_constant, object_hook=object_hook,
-            object_pairs_hook=object_pairs_hook)
+        return _hooks_loads(s, parse_float, parse_int, parse_constant,
+                            object_hook, object_pairs_hook)
     if _ext is not None:
         return _ext.loads(s)
     return _fallback_loads(s)
@@ -343,6 +351,19 @@ def wire_encode(obj, compact: bool = True) -> str:
     """The stdlib C encoder's wire for one Python value -- the dump
     route's floor, reached without constructing an encoder per call.
     Raises exactly what :meth:`json.JSONEncoder.encode` raises."""
+    native = _NATIVE_WIRE
+    if native is _UNPROBED:
+        native = _probe_native_wire()
+    if native is not None:
+        pair = native(obj, compact)
+        if pair is not None:
+            return pair[0]
+    return _wire_stdlib(obj, compact)
+
+
+def _wire_stdlib(obj, compact: bool = True) -> str:
+    """The stdlib C encoder's wire (the reused _json object, or the
+    JSONEncoder when the probe found no usable C encoder)."""
     global _FAST_WIRE
     fast = _FAST_WIRE
     if fast is None:
@@ -351,6 +372,121 @@ def wire_encode(obj, compact: bool = True) -> str:
     if enc is not None:
         return "".join(enc(obj, 0))
     return (_WIRE_COMPACT if compact else _WIRE_SPACED).encode(obj)
+
+
+# The native wire encoder (yeptris._native.wire_encode / wire_encode_ex,
+# #249): the same walk into ONE byte buffer instead of the _json chunk
+# iterator, plus the dumps gate's facts in the same call (wire_encode_ex
+# answers (wire, flags): bit0 a float value, bit1 nesting past the
+# engine's 256-level walk bound, bit2 a map key whose wire content spans
+# the 1024-char bound -- flags 0 means the engine route would hand back
+# exactly these bytes). _UNPROBED until the loaded interpreter is asked;
+# then the bound wire_encode_ex, or None when the extension predates it
+# or drifts from the JSONEncoder's bytes.
+_UNPROBED = object()
+_NATIVE_WIRE = _UNPROBED
+
+
+def _wire_flags(value) -> int:
+    """The gate's facts for one probe value, computed independently of
+    the extension: the bit set the native encoder must report."""
+    flags = 0
+    stack = [(value, 0)]
+    while stack:
+        v, depth = stack.pop()
+        t = type(v)
+        if t is float:
+            flags |= 1
+        elif t is dict:
+            nd = depth + 1
+            if nd > 256:
+                flags |= 2
+            for k, x in v.items():
+                if len(_WIRE_COMPACT.encode(k).encode("utf-8")) - 2 >= 1023:  # the wire's escaped bytes
+                    flags |= 4
+                stack.append((x, nd))
+        elif t is list or t is tuple:
+            nd = depth + 1
+            if nd > 256:
+                flags |= 2
+            for x in v:
+                stack.append((x, nd))
+    return flags
+
+
+def _probe_native_wire():
+    """Trust-then-verify ON THE LOADED INTERPRETER: the extension's wire
+    encoder must spell every probe class -- both paddings, the scalar
+    roots, escapes, controls, non-ASCII, floats, big ints, the depth and
+    key-span bounds -- exactly as the JSONEncoder does, report the same
+    gate facts, and answer None (the stdlib route) for the unencodable
+    and coerced-key classes. A drift, or an extension without both
+    doors, keeps the stdlib route and the bytes never move."""
+    global _NATIVE_WIRE
+    fn = getattr(_ext, "wire_encode", None) if _ext is not None else None
+    ex = getattr(_ext, "wire_encode_ex", None) if _ext is not None else None
+    ok = fn is not None and ex is not None
+    if ok:
+        nest256 = 1
+        for _ in range(256):
+            nest256 = [nest256]
+        extra = (
+            "\x00\x01\x1f\"\\", "\x7fé\U0001F600", -0.0, 1e-05, 1e16, 0.1, [0.5],
+            {"f": -2.5}, {"a" * 3: [{"b": {}}, []]},
+            [True, False, None, 0, -1, 2 ** 64, -(10 ** 40)], 2 ** 100,
+            nest256, [nest256], {"k" * 1022: 1}, {"k" * 1023: 1},
+            {"é" * 511: 1}, {"é" * 512: 1}, {"\n" * 511: 1}, {"\n" * 512: 1},
+            {"a\n" * 300: 1}, "", {}, [], [""], {"": ""}, "\x00" * 700,
+            {"a": "b" * 600}, {"q": {"r": {"s": [1, 2, 3]}}},
+        )
+        for compact, slow in ((True, _WIRE_COMPACT), (False, _WIRE_SPACED)):
+            for value in _PROBE_WIRE + extra:
+                want = slow.encode(value)
+                if fn(value, compact) != want:
+                    ok = False
+                    break
+                pair = ex(value, compact)
+                if pair is None or pair[0] != want or pair[1] != _wire_flags(value):
+                    ok = False
+                    break
+            if not ok:
+                break
+        if ok:
+            for bad in (object(), {1: "a"}, {"a": {2: 3}}, {object(): 1},
+                        float("nan"), float("inf"), [float("-inf")],
+                        {"a": "\ud800"}, "\ud800", {"a": {1, 2}}, {"a": b"x"},
+                        {1, 2}, [object()]):
+                if fn(bad, True) is not None or ex(bad, True) is not None:
+                    ok = False
+                    break
+    _NATIVE_WIRE = ex if ok else None
+    return _NATIVE_WIRE
+
+
+def _dumps_engine(obj, wire: str, compact: bool) -> str:
+    """The engine round trip for an already-encoded wire; the entry walk
+    owns whatever the engine refuses."""
+    try:
+        out = _engine_json(wire.encode("utf-8"), compact)
+    except (ValueError, F.YeptrisError, AttributeError):
+        out = None  # unencodable / refused: the entry walk decides
+    if out is not None:
+        return out
+    return _walk_dumps(obj, compact)
+
+
+def _dumps_slow(obj, compact: bool = True) -> str:
+    """The stdlib-wire route of dumps (the pure-Python implementation,
+    and the native entry's fallback for the trees outside its table)."""
+    try:
+        wire = _wire_stdlib(obj, compact)
+    except (TypeError, ValueError, RecursionError):
+        wire = None  # the entry walk owns the unsupported cases
+    if wire is not None:
+        if _wire_is_canonical(wire):
+            return wire
+        return _dumps_engine(obj, wire, compact)
+    return _walk_dumps(obj, compact)
 
 
 def dumps(obj, *, compact: bool = True) -> str:
@@ -366,30 +502,34 @@ def dumps(obj, *, compact: bool = True) -> str:
     Only the JSON data model is encodable (dict/list/str/int/float/
     bool/None) -- exactly what :func:`loads` produces.
 
-    The route (yeptris-py#145, #234): the stdlib C encoder produces the
-    wire in one pass; when that wire already IS the canonical text (no
-    float, engine-acceptable -- the economy note at the encoders), it
-    is the answer. Otherwise the engine re-parses it and the canonical
-    writer emits the contract bytes (#141 quoting, #651 floats). Every
-    case the route cannot represent -- sets, datetimes, NaN/Infinity,
-    nesting past the engine's bound -- RAISES on the stdlib stage or
-    fails the parse, and the route falls back to the entry-building
-    walk, preserving the exact legacy behavior.
+    The route (yeptris-py#145, #234, #249): the native wire encoder (or
+    the stdlib C encoder behind it) produces the wire in one pass; when
+    that wire already IS the canonical text (no float, within the
+    engine's bounds -- the economy note at the encoders), it is the
+    answer. Otherwise the engine re-parses it and the canonical writer
+    emits the contract bytes (#141 quoting, #651 floats). Every case the
+    route cannot represent -- sets, datetimes, NaN/Infinity, nesting
+    past the engine's bound -- RAISES on the stdlib stage or fails the
+    parse, and the route falls back to the entry-building walk,
+    preserving the exact legacy behavior.
     """
     if F.JSON_SERIALIZE_AVAILABLE:
-        try:
-            wire = wire_encode(obj, compact)
-        except (TypeError, ValueError, RecursionError):
-            wire = None  # the entry walk owns the unsupported cases
-        if wire is not None:
-            if _wire_is_canonical(wire):
-                return wire
-            try:
-                out = _engine_json(wire.encode("utf-8"), compact)
-            except (ValueError, F.YeptrisError, AttributeError):
-                out = None  # unencodable / refused: the entry walk decides
-            if out is not None:
-                return out
+        native = _NATIVE_WIRE
+        if native is _UNPROBED:
+            native = _probe_native_wire()
+        pair = native(obj, compact) if native is not None else None
+        if pair is not None:
+            wire, flags = pair
+            if flags == 0:
+                global _canonical
+                can = _canonical
+                if can is None:
+                    can = _probe_canonical()
+                    _canonical = can
+                if can:
+                    return wire
+            return _dumps_engine(obj, wire, compact)
+        return _dumps_slow(obj, compact)
     return _walk_dumps(obj, compact)
 
 
@@ -561,3 +701,14 @@ def dump(obj, fp, *, compact: bool = True) -> str:
     fp.write(s)
     return s
 
+
+# The bound C entries (#249): when the extension carries them, the
+# module's loads/dumps ARE the C functions -- no Python frame on the
+# hot path. The extension calls back into this module (registered
+# below) for the hook form, the stdlib route, the engine round trip
+# and the probes.
+if (_ext is not None and getattr(_ext, "json_loads", None) is not None
+        and getattr(_ext, "json_dumps", None) is not None):
+    _ext._set_json_module(sys.modules[__name__])
+    loads = _ext.json_loads
+    dumps = _ext.json_dumps
