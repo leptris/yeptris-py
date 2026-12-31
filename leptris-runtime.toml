@@ -12,7 +12,7 @@ runtime = "python"
 [python]
 floor = "3.9"                      # == pyproject.toml requires-python (>=3.9)
 abi = "abi3"                       # cp39-abi3: one wheel per platform
-free_threaded = false
+free_threaded = "3.14"
 platforms = [
   "manylinux2014_x86_64", "manylinux2014_aarch64", "manylinux2014_i686",
   "manylinux2014_armv7l", "manylinux2014_ppc64le", "manylinux2014_s390x",

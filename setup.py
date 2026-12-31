@@ -18,18 +18,33 @@ from the extension (@loader_path on macOS, $ORIGIN on Linux; never an
 absolute build path, the platform-gem lesson). auditwheel repair on
 Linux may relocate the lib into yeptris.libs/ — the wheel smoke gate
 proves the final artifact loads either way.
+
+FREE-THREADED BUILDS (PEP 703, yeptris-py#268): the stable ABI has no
+free-threaded support, so when the building interpreter reports
+Py_GIL_DISABLED the extension drops Py_LIMITED_API/py_limited_api and
+compiles against the interpreter's full C API — bdist_wheel then tags
+the wheel cp314t-cp314t-<platform> (a separate artifact, alongside the
+cp39-abi3 wheel). The GIL builds keep abi3 unchanged.
 """
 
 import os
 import re
 import shutil
 import sys
+import sysconfig
 import tarfile
 from pathlib import Path
 
 from setuptools import Extension, setup
 
 _PY39 = sys.version_info >= (3, 9)
+
+
+def _free_threaded() -> bool:
+    """True when building for a free-threaded interpreter (cpXYt):
+    PEP 703's build defines Py_GIL_DISABLED in sysconfig and does not
+    support the stable ABI (abi3 wheels are GIL-build only)."""
+    return bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
 
 def _src_roots():
@@ -228,6 +243,12 @@ def _native_ext(vendor: bool):
     else:
         link_dirs = [lib_dir]
 
+    free_threaded = _free_threaded()
+    ext_kwargs = {}
+    if not free_threaded:
+        # abi3 (stable ABI 3.9+): the GIL-build wheel
+        ext_kwargs["define_macros"] = [("Py_LIMITED_API", "0x03090000")]
+        ext_kwargs["py_limited_api"] = True
     return Extension(
         "yeptris._native",
         ["ext/yeptris_native.c"],
@@ -235,8 +256,7 @@ def _native_ext(vendor: bool):
         library_dirs=link_dirs,
         libraries=[lib_name],
         extra_compile_args=["-O3"],
-        define_macros=[("Py_LIMITED_API", "0x03090000")],
-        py_limited_api=True,
+        **ext_kwargs,
         **link,
     )
 
@@ -276,5 +296,6 @@ setup(
     # does not repair (Windows: nothing else pulls the DLL in — the
     # ctypes ladder globs these paths)
     package_data={"yeptris._platform": ["*/*", "*"]},
-    options={"bdist_wheel": {"py_limited_api": _limited_api()}},
+    # free-threaded builds are versioned (cp314t-cp314t): no abi3 option
+    options={} if _free_threaded() else {"bdist_wheel": {"py_limited_api": _limited_api()}},
 )

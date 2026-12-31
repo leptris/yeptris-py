@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import pathlib
 import sys
+import sysconfig
 import tempfile
 
 
@@ -39,12 +40,25 @@ def main() -> int:
         print(f"SMOKE FAIL: yaml round-trip {got!r} != {tree!r}")
         return 1
 
-    # JSON: strict face round-trip
+    # JSON: strict face round-trip (imports the native extension when
+    # the wheel carries it)
     import yeptris.json as yjson
 
     doc = {"a": [1, 2, 3], "b": "x", "c": None, "d": True}
     if yjson.loads(yjson.dumps(doc)) != doc:
         print("SMOKE FAIL: json round-trip")
+        return 1
+
+    # Free-threaded CPython (PEP 703, yeptris-py#268): the native
+    # extension must declare Py_MOD_GIL_NOT_USED — importing the
+    # package must not re-enable the GIL on a cpXYt wheel.
+    if sysconfig.get_config_var("Py_GIL_DISABLED") and getattr(
+        sys, "_is_gil_enabled", lambda: True
+    )():
+        print(
+            "SMOKE FAIL: the GIL was re-enabled on a free-threaded build "
+            "(the native extension is missing Py_MOD_GIL_NOT_USED?)"
+        )
         return 1
 
     print(

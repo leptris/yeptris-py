@@ -8,8 +8,21 @@
  * Python caches str hashes on the object and dict probes compare
  * repeated keys — identical objects make dict probes pointer-equal.
  *
- * Python 3.9+ ABI. GIL held throughout (refcounted object building).
- * No GC games: refcounting replaces Ruby's page-growth mechanism. */
+ * Python 3.9+ ABI: the GIL builds compile with Py_LIMITED_API (abi3,
+ * one wheel per platform); the free-threaded cpXYt build (PEP 703)
+ * compiles against the interpreter's full 3.13+ C API instead — the
+ * stable ABI has no free-threaded support. That build is multi-phase
+ * initialized and declares Py_MOD_GIL_NOT_USED (yeptris-py#268), so
+ * importing it never re-enables the GIL; the abi3 build keeps the
+ * single-phase init the stable ABI allows.
+ *
+ * Thread safety: the process-wide caches (the key cache, the wire
+ * cache, and the registered json module / wire-probe state) are the
+ * only mutable shared state; each takes a PyMutex under the GIL-free
+ * build (the macros compile to nothing under Py_LIMITED_API: abi3
+ * wheels only load on GIL builds, where the GIL is the lock). Every
+ * other binding is per-call stack state. No GC games: refcounting
+ * replaces Ruby's page-growth mechanism. */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <float.h>
@@ -39,6 +52,24 @@
 
 #define YEP_JP_MAX 1000
 #define YEP_KC 1024
+
+/* Free-threaded builds (PEP 703): the process-wide caches are shared
+ * by every thread, so each access is a critical section. PyMutex is
+ * the public 3.13+ lock (it coordinates with the GIL: a thread
+ * holding the GIL releases it while parked). It is hidden under
+ * Py_LIMITED_API 3.9, which is correct — abi3 wheels are GIL-build
+ * only, so the GIL is the lock there and the macros compile to
+ * nothing. */
+#if !defined(Py_LIMITED_API) && PY_VERSION_HEX >= 0x030D0000
+static PyMutex yep_kc_mu = {0};
+static PyMutex yep_wc_mu = {0};
+static PyMutex yep_state_mu = {0};
+#define YEP_LOCK(mu) PyMutex_Lock(&(mu))
+#define YEP_UNLOCK(mu) PyMutex_Unlock(&(mu))
+#else
+#define YEP_LOCK(mu) ((void)0)
+#define YEP_UNLOCK(mu) ((void)0)
+#endif
 
 /* Does any of these 8 bytes need attention in a JSON string (< 0x20,
  * '"', '\\')? The byte-wise SWAR probes (the hasless form is exact
@@ -70,19 +101,23 @@ static int yep_utf8_tried = 0;
 
 static void yep_resolve_utf8(void) {
     if (yep_utf8_tried) return;
-    yep_utf8_tried = 1;
+    YEP_LOCK(yep_state_mu);
+    if (!yep_utf8_tried) {
 #if defined(_WIN32)
-    {
-        HMODULE hm = GetModuleHandleW(L"python3.dll");
-        if (hm == NULL) hm = GetModuleHandleW(NULL);
-        if (hm != NULL) {
-            FARPROC proc = GetProcAddress(hm, "PyUnicode_AsUTF8AndSize");
-            memcpy(&yep_utf8_sym, &proc, sizeof(yep_utf8_sym));
+        {
+            HMODULE hm = GetModuleHandleW(L"python3.dll");
+            if (hm == NULL) hm = GetModuleHandleW(NULL);
+            if (hm != NULL) {
+                FARPROC proc = GetProcAddress(hm, "PyUnicode_AsUTF8AndSize");
+                memcpy(&yep_utf8_sym, &proc, sizeof(yep_utf8_sym));
+            }
         }
-    }
 #else
-    yep_utf8_sym = (yep_utf8_fn)dlsym(RTLD_DEFAULT, "PyUnicode_AsUTF8AndSize");
+        yep_utf8_sym = (yep_utf8_fn)dlsym(RTLD_DEFAULT, "PyUnicode_AsUTF8AndSize");
 #endif
+        yep_utf8_tried = 1;
+    }
+    YEP_UNLOCK(yep_state_mu);
 }
 
 /* Borrowed UTF-8 view of an exact str; *keep receives a new reference
@@ -122,8 +157,10 @@ static const char* yep_str_utf8(PyObject* s, Py_ssize_t* n, PyObject** keep) {
  * Values decode directly: a value table was measured a net loss (the
  * unique strings of a large document evict the repeated ones, so every
  * insert paid the eviction's dealloc and the hit rate collapsed).
- * GIL-protected like the rest of the extension; keys longer than the
- * copy bound are not cache-eligible (they decode directly). */
+ * GIL-protected on the abi3 build; under free-threading the table is
+ * a critical section (yep_kc_mu) and the decode runs outside it, so
+ * the lock only guards the slot access. Keys longer than the copy
+ * bound are not cache-eligible (they decode directly). */
 #define YEP_KEY_MAX 48
 
 typedef struct {
@@ -174,11 +211,16 @@ static YEP_INLINE uint64_t yep_key_hash(const char* sp, size_t sl) {
 static YEP_INLINE PyObject* yep_str_intern(kcent* tab, unsigned mask, const char* sp, size_t sl,
                                            int* bad) {
     uint64_t h = yep_key_hash(sp, sl);
-    kcent* e = &tab[(unsigned)(h & mask)];
+    unsigned idx = (unsigned)(h & mask);
+    YEP_LOCK(yep_kc_mu);
+    kcent* e = &tab[idx];
     if (e->key != NULL && e->h == h && e->len == (uint32_t)sl && memcmp(e->cp, sp, sl) == 0) {
-        Py_INCREF(e->key);
-        return e->key;
+        PyObject* hit = e->key;
+        Py_INCREF(hit);
+        YEP_UNLOCK(yep_kc_mu);
+        return hit;
     }
+    YEP_UNLOCK(yep_kc_mu);
     PyObject* s = PyUnicode_DecodeUTF8(sp, (Py_ssize_t)sl, NULL);
     if (s == NULL) {
         PyErr_Clear();
@@ -189,12 +231,16 @@ static YEP_INLINE PyObject* yep_str_intern(kcent* tab, unsigned mask, const char
      * repeated keys, so dict probes already take the pointer-equality
      * fast path — registering in the interned dict is pure overhead
      * on unique-key documents (measured 2x on a flat str:str corpus) */
-    Py_XDECREF(e->key);
+    YEP_LOCK(yep_kc_mu);
+    e = &tab[idx];
+    PyObject* old = e->key;
     e->h = h;
     e->len = (uint32_t)sl;
     memcpy(e->cp, sp, sl);
     e->key = s; /* the table owns this reference */
     Py_INCREF(s);
+    YEP_UNLOCK(yep_kc_mu);
+    Py_XDECREF(old); /* a str: the dealloc runs outside the critical section */
     return s;
 }
 
@@ -634,21 +680,41 @@ static int yep_wire_state = 0; /* 0 unprobed, 1 native trusted, 2 stdlib route *
 
 static PyObject* py_set_json_module(PyObject* self, PyObject* mod) {
     (void)self;
-    Py_XDECREF(yep_json_mod);
+    YEP_LOCK(yep_state_mu);
+    PyObject* old = yep_json_mod;
     Py_INCREF(mod);
     yep_json_mod = mod;
     yep_wire_state = 0;
+    YEP_UNLOCK(yep_state_mu);
+    Py_XDECREF(old); /* outside the lock: a module dealloc runs Python code */
     Py_RETURN_NONE;
+}
+
+/* New reference to the registered yeptris.json module (NULL with the
+ * RuntimeError set when _set_json_module has not run). The lock
+ * guards only the pointer swap: the caller owns the reference, so a
+ * concurrent re-registration cannot free the module underneath it. */
+static PyObject* yep_json_mod_get(void) {
+    YEP_LOCK(yep_state_mu);
+    PyObject* mod = yep_json_mod;
+    Py_XINCREF(mod);
+    YEP_UNLOCK(yep_state_mu);
+    if (mod == NULL) PyErr_SetString(PyExc_RuntimeError, "json module not registered");
+    return mod;
+}
+
+static int yep_wire_state_get(void) {
+    YEP_LOCK(yep_state_mu);
+    int state = yep_wire_state;
+    YEP_UNLOCK(yep_state_mu);
+    return state;
 }
 
 /* Calls a json.py helper by attribute name; c == NULL stops the
  * argument list (PyObject_CallFunctionObjArgs' NUL terminator). */
-static PyObject* yep_call_helper(const char* name, PyObject* a, PyObject* b, PyObject* c) {
-    if (yep_json_mod == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, "json module not registered");
-        return NULL;
-    }
-    PyObject* fn = PyObject_GetAttrString(yep_json_mod, name);
+static PyObject* yep_call_helper_mod(PyObject* mod, const char* name, PyObject* a, PyObject* b,
+                                     PyObject* c) {
+    PyObject* fn = PyObject_GetAttrString(mod, name);
     if (fn == NULL) return NULL;
     PyObject* res = PyObject_CallFunctionObjArgs(fn, a, b, c, NULL);
     Py_DECREF(fn);
@@ -685,11 +751,10 @@ static PyObject* py_json_loads(PyObject* self, PyObject* args, PyObject* kwargs)
         }
     }
     if (!any) return yep_loads_impl(s);
-    if (yep_json_mod == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, "json module not registered");
-        return NULL;
-    }
-    PyObject* fn = PyObject_GetAttrString(yep_json_mod, "_hooks_loads");
+    PyObject* mod = yep_json_mod_get();
+    if (mod == NULL) return NULL;
+    PyObject* fn = PyObject_GetAttrString(mod, "_hooks_loads");
+    Py_DECREF(mod);
     if (fn == NULL) return NULL;
     PyObject* res = PyObject_CallFunctionObjArgs(fn, s, pf, pi, pc, oh, oph, NULL);
     Py_DECREF(fn);
@@ -713,47 +778,71 @@ static PyObject* py_json_dumps(PyObject* self, PyObject* args, PyObject* kwargs)
         static char* kwlist[] = {"obj", "compact", NULL};
         if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|p:dumps", kwlist, &obj, &compact)) return NULL;
     }
-    if (yep_json_mod == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, "json module not registered");
-        return NULL;
-    }
-    if (yep_wire_state == 0) {
-        /* the trust-then-verify probe runs once (json._probe_native_wire) */
-        PyObject* probe = PyObject_GetAttrString(yep_json_mod, "_probe_native_wire");
-        if (probe == NULL) return NULL;
+    PyObject* mod = yep_json_mod_get();
+    if (mod == NULL) return NULL;
+    int state = yep_wire_state_get();
+    if (state == 0) {
+        /* the trust-then-verify probe runs once (json._probe_native_wire);
+         * a racing pair both probe -- the probe is pure -- and the first
+         * stored verdict wins */
+        PyObject* probe = PyObject_GetAttrString(mod, "_probe_native_wire");
+        if (probe == NULL) {
+            Py_DECREF(mod);
+            return NULL;
+        }
         PyObject* res = PyObject_CallObject(probe, NULL);
         Py_DECREF(probe);
-        if (res == NULL) return NULL;
-        yep_wire_state = (res == Py_None) ? 2 : 1;
+        if (res == NULL) {
+            Py_DECREF(mod);
+            return NULL;
+        }
+        int ns = (res == Py_None) ? 2 : 1;
         Py_DECREF(res);
+        YEP_LOCK(yep_state_mu);
+        if (yep_wire_state == 0) yep_wire_state = ns;
+        state = yep_wire_state;
+        YEP_UNLOCK(yep_state_mu);
     }
     PyObject* cobj = compact ? Py_True : Py_False;
-    if (yep_wire_state == 2) return yep_call_helper("_dumps_slow", obj, cobj, NULL);
+    PyObject* out;
+    if (state == 2) {
+        out = yep_call_helper_mod(mod, "_dumps_slow", obj, cobj, NULL);
+        Py_DECREF(mod);
+        return out;
+    }
     unsigned flags = 0;
     PyObject* wire = wire_encode_body(obj, compact != 0, &flags);
-    if (wire == NULL) return yep_call_helper("_dumps_slow", obj, cobj, NULL);
+    if (wire == NULL) {
+        out = yep_call_helper_mod(mod, "_dumps_slow", obj, cobj, NULL);
+        Py_DECREF(mod);
+        return out;
+    }
     if (flags == 0) {
-        PyObject* can = PyObject_GetAttrString(yep_json_mod, "_canonical");
+        PyObject* can = PyObject_GetAttrString(mod, "_canonical");
         if (can == NULL) {
             Py_DECREF(wire);
+            Py_DECREF(mod);
             return NULL;
         }
         if (can == Py_None) {
             Py_DECREF(can);
-            PyObject* probe = PyObject_GetAttrString(yep_json_mod, "_probe_canonical");
+            PyObject* probe = PyObject_GetAttrString(mod, "_probe_canonical");
             if (probe == NULL) {
                 Py_DECREF(wire);
+                Py_DECREF(mod);
                 return NULL;
             }
             PyObject* res = PyObject_CallObject(probe, NULL);
             Py_DECREF(probe);
             if (res == NULL) {
                 Py_DECREF(wire);
+                Py_DECREF(mod);
                 return NULL;
             }
-            if (PyObject_SetAttrString(yep_json_mod, "_canonical", res) < 0) {
+            if (PyObject_SetAttrString(mod, "_canonical", res) < 0) {
                 Py_DECREF(res);
                 Py_DECREF(wire);
+                Py_DECREF(mod);
                 return NULL;
             }
             can = res;
@@ -762,13 +851,18 @@ static PyObject* py_json_dumps(PyObject* self, PyObject* args, PyObject* kwargs)
         Py_DECREF(can);
         if (ok < 0) {
             Py_DECREF(wire);
+            Py_DECREF(mod);
             return NULL;
         }
-        if (ok) return wire;
+        if (ok) {
+            Py_DECREF(mod);
+            return wire;
+        }
     }
-    PyObject* res = yep_call_helper("_dumps_engine", obj, wire, cobj);
+    out = yep_call_helper_mod(mod, "_dumps_engine", obj, wire, cobj);
     Py_DECREF(wire);
-    return res;
+    Py_DECREF(mod);
+    return out;
 }
 
 /* ---- the wire encoder (native dumps; yeptris-py#249) ------------------
@@ -820,8 +914,9 @@ static PyObject* py_json_dumps(PyObject* self, PyObject* args, PyObject* kwargs)
  * loads() built: the key cache hands back the same key objects for
  * repeated keys (and callers reusing a tree hand back the same value
  * objects), so the wire of a repeated string is spelled once. A
- * process-wide table (GIL-protected like the rest of the extension);
- * a slot replaces its occupant, so at most YEP_WC strings are held. */
+ * process-wide table (GIL-protected on the abi3 build, a critical
+ * section under free-threading); a slot replaces its occupant, so at
+ * most YEP_WC strings are held. */
 #define YEP_WC 256
 #define YEP_WC_MAX 48
 
@@ -1001,24 +1096,34 @@ static int wb_json_str_raw(wbuf* b, PyObject* s) {
 /* The wire string through the identity cache. *content receives the
  * wire byte count between the quotes (escapes spelled). */
 static YEP_INLINE int wb_json_str(wbuf* b, PyObject* s, size_t* content) {
-    wcent* e = &yep_wc[wc_slot(s)];
+    unsigned slot = wc_slot(s);
+    YEP_LOCK(yep_wc_mu);
+    wcent* e = &yep_wc[slot];
     if (e->key == s) {
-        if (!wb_put(b, e->wire, e->wlen)) return 0;
-        if (content != NULL) *content = e->clen;
+        char wire[YEP_WC_MAX];
+        uint32_t wlen = e->wlen, clen = e->clen;
+        memcpy(wire, e->wire, wlen);
+        YEP_UNLOCK(yep_wc_mu);
+        if (!wb_put(b, wire, wlen)) return 0;
+        if (content != NULL) *content = clen;
         return 1;
     }
+    YEP_UNLOCK(yep_wc_mu);
     size_t start = b->len;
     if (!wb_json_str_raw(b, s)) return 0;
     size_t wlen = b->len - start;
     if (content != NULL) *content = wlen - 2;
     if (wlen <= YEP_WC_MAX) {
+        YEP_LOCK(yep_wc_mu);
+        e = &yep_wc[slot];
         PyObject* old = e->key;
         Py_INCREF(s);
         e->key = s;
         wb_copy(e->wire, b->p + start, wlen);
         e->wlen = (uint32_t)wlen;
         e->clen = (uint32_t)(wlen - 2);
-        Py_XDECREF(old);
+        YEP_UNLOCK(yep_wc_mu);
+        Py_XDECREF(old); /* a str: the dealloc runs outside the critical section */
     }
     return 1;
 }
@@ -1952,6 +2057,78 @@ static PyMethodDef methods[] = {
     {NULL, NULL, 0, NULL},
 };
 
+/* Multi-phase init (PEP 489) is available — and needed for the PEP 703
+ * Py_mod_gil slot — only outside the 3.9 stable ABI (the free-threaded
+ * cpXYt build compiles against the full 3.13+ C API). */
+#if defined(Py_mod_gil) && defined(Py_MOD_GIL_NOT_USED) && \
+    defined(Py_mod_multiple_interpreters) && defined(Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED)
+#define YEP_MULTI_PHASE 1
+#else
+#define YEP_MULTI_PHASE 0
+#endif
+
+/* The exec slot (multi-phase init, PEP 489): the process-wide state
+ * is written once, before the module is published to Python threads. */
+static int yep_exec(PyObject* m) {
+    const char* cm = getenv("YEPTRIS_NATIVE_CACHE");
+    if (yep_cache_mode == 0 && cm != NULL && strcmp(cm, "off") == 0) yep_cache_mode = 1;
+    yep_resolve_utf8();
+    if (JSONDecodeError == NULL) {
+        PyObject* jd = PyImport_ImportModule("json.decoder");
+        if (jd == NULL) return -1;
+        PyObject* jde = PyObject_GetAttrString(jd, "JSONDecodeError");
+        Py_DECREF(jd);
+        if (jde == NULL) return -1;
+        JSONDecodeError = jde;
+    }
+    if (yep_decline == NULL) {
+        PyObject* d = PyObject_CallObject((PyObject*)&PyBaseObject_Type, NULL);
+        if (d == NULL) return -1;
+        yep_decline = d; /* the global owns the first reference */
+    }
+    Py_INCREF(yep_decline); /* the module attribute owns one too */
+    if (PyModule_AddObject(m, "DECLINE", yep_decline) < 0) {
+        Py_DECREF(yep_decline);
+        return -1;
+    }
+    return 0;
+}
+
+#if YEP_MULTI_PHASE
+
+static PyModuleDef_Slot yep_slots[] = {
+    {Py_mod_exec, (void*)yep_exec},
+    /* the caches are process-wide and hold objects from the first
+     * interpreter: the module is not re-entrant (multi-phase's default
+     * without this slot is "supports multiple interpreters") */
+    {Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED},
+    /* PEP 703 (yeptris-py#268): importing never re-enables the GIL */
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+    {0, NULL},
+};
+
+static struct PyModuleDef moduledef = {
+    PyModuleDef_HEAD_INIT,
+    "yeptris._native",
+    "Fused RFC 8259 scanner/materializer over libyeptris kernels.",
+    0,
+    methods,
+    yep_slots,
+    NULL, NULL, NULL,
+};
+
+PyMODINIT_FUNC PyInit__native(void) {
+    return PyModuleDef_Init(&moduledef);
+}
+
+#else /* the abi3 (Py_LIMITED_API 0x03090000) build: GIL builds only */
+
+/* The stable ABI hides the Py_mod_gil / Py_mod_multiple_interpreters
+ * slots (and abi3 wheels never load on a free-threaded interpreter),
+ * so the abi3 build keeps single-phase init with m_size -1: the legacy
+ * path's built-in "not re-entrant" rejection, never multi-phase's
+ * default multiple-interpreter support (which would share the
+ * process-wide caches across interpreters). */
 static struct PyModuleDef moduledef = {
     PyModuleDef_HEAD_INIT,
     "yeptris._native",
@@ -1962,22 +2139,13 @@ static struct PyModuleDef moduledef = {
 };
 
 PyMODINIT_FUNC PyInit__native(void) {
-    const char* cm = getenv("YEPTRIS_NATIVE_CACHE");
-    if (cm != NULL && strcmp(cm, "off") == 0) yep_cache_mode = 1;
     PyObject* m = PyModule_Create(&moduledef);
     if (m == NULL) return NULL;
-    PyObject* jd = PyImport_ImportModule("json.decoder");
-    if (jd == NULL) { Py_DECREF(m); return NULL; }
-    JSONDecodeError = PyObject_GetAttrString(jd, "JSONDecodeError");
-    Py_DECREF(jd);
-    if (JSONDecodeError == NULL) { Py_DECREF(m); return NULL; }
-    yep_decline = PyObject_CallObject((PyObject*)&PyBaseObject_Type, NULL);
-    if (yep_decline == NULL) { Py_DECREF(m); return NULL; }
-    Py_INCREF(yep_decline); /* the module attribute owns one; yep_decline its own */
-    if (PyModule_AddObject(m, "DECLINE", yep_decline) < 0) {
-        Py_DECREF(yep_decline);
+    if (yep_exec(m) < 0) {
         Py_DECREF(m);
         return NULL;
     }
     return m;
 }
+
+#endif /* YEP_MULTI_PHASE */
