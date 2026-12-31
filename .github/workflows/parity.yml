@@ -1,0 +1,23 @@
+name: binding-surface-parity
+
+# The engine-surface parity report (docs/binding-surface-parity.md §4 in
+# leptris/.github): the engine headers' export macros vs yeptris/_ffi.py's
+# ctypes declarations. report_only until a baseline is recorded.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    permissions:
+      contents: read
+    uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
+    with:
+      binding: yeptris-py
+      engine_ref: v0.6.126
+      report_only: true

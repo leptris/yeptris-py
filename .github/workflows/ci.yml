@@ -35,19 +35,19 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      # TODO.restructure/40: the C core rides the NEWEST RELEASE TAG —
-      # the artifact wheels vendor. Green-on-C-main proved nothing
-      # about the tag (the 0.1.13.5 lesson on the Ruby side).
-      - name: Resolve the C core ref
+      # TODO.restructure/40: the C core rides the SSOT engine pin
+      # (leptris-runtime.toml) — the same tag the shared release train
+      # builds the wheels from, never a floating ref and never C main.
+      - name: Resolve the engine pin (leptris-runtime.toml)
         shell: bash
-        run: echo "YEP_C_REF=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/leptris/yeptris.git 'v*' | head -1 | cut -d/ -f3)" >> "$GITHUB_ENV"
+        run: bash scripts/engine_pin.sh >> "$GITHUB_ENV"
 
-      - name: Checkout libyeptris (the C core)
+      - name: Checkout libyeptris (the SSOT engine pin)
         uses: actions/checkout@v4
         with:
-          repository: leptris/yeptris
+          repository: ${{ env.ENGINE_REPO }}
           path: libyeptris-src
-          ref: ${{ env.YEP_C_REF }}
+          ref: ${{ env.ENGINE_TAG }}
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -143,16 +143,16 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Resolve the C core ref
+      - name: Resolve the engine pin (leptris-runtime.toml)
         shell: bash
-        run: echo "YEP_C_REF=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/leptris/yeptris.git 'v*' | head -1 | cut -d/ -f3)" >> "$GITHUB_ENV"
+        run: bash scripts/engine_pin.sh >> "$GITHUB_ENV"
 
-      - name: Checkout libyeptris (the C core)
+      - name: Checkout libyeptris (the SSOT engine pin)
         uses: actions/checkout@v4
         with:
-          repository: leptris/yeptris
+          repository: ${{ env.ENGINE_REPO }}
           path: libyeptris-src
-          ref: ${{ env.YEP_C_REF }}
+          ref: ${{ env.ENGINE_TAG }}
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'

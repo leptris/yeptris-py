@@ -19,12 +19,19 @@ from ._errors import (  # noqa: F401 — the taxonomy, at package level too
     ParseError,
     YeptrisError,
 )
+from . import _ffi
 from ._dumper import dump, dump_all
 from ._loader import load, load_all
 from ._loader import load_all_async, safe_load_all_async
 from ._validate import Schema  # noqa: F401 — the compiled JSON-Schema
 # economy's class, at package level (#209); the full face (compile_schema,
 # validate, Diagnostic, ...) rides the `yeptris.schema` submodule
+
+
+def engine_version() -> str:
+    """The version string reported by the loaded libyeptris engine."""
+    return _ffi.engine_version()
+
 
 try:  # pyproject.toml is the version SSOT; the dev tree (not
     # installed) falls back to reading it directly
@@ -52,5 +59,6 @@ __all__ = [
     "YAMLError", "MarkedYAMLError", "ValidationError",
     "ReaderError", "ScannerError", "ParserError", "ComposerError",
     "ConstructorError", "RepresenterError", "EmitterError",
+    "engine_version",
     "__version__",
 ]

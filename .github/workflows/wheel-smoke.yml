@@ -1,0 +1,29 @@
+name: wheel-smoke
+
+# The post-publish smoke (docs/runtime-native-release.md §5.3): installs
+# the PUBLISHED wheel from PyPI per SSOT platform family and asserts
+# the installed version, the engine-version accessor and
+# scripts/runtime_smoke.py.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published version to smoke (default: latest on PyPI)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    uses: leptris/.github/.github/workflows/python-wheel-smoke.yml@main
+    with:
+      version: ${{ inputs.version || '' }}
+      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+    secrets: inherit

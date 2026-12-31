@@ -1,0 +1,32 @@
+name: release-dryrun
+
+# The release rehearsal lane (docs/runtime-native-release.md §5.2):
+# every PR that touches the release machinery runs the full shared
+# train with publish: false — no tag, no release, no PyPI upload.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - '.github/workflows/wheel-smoke.yml'
+      - 'leptris-runtime.toml'
+      - 'pyproject.toml'
+      - 'setup.py'
+      - 'MANIFEST.in'
+      - 'scripts/**'
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/python-wheel-release.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
+    secrets: inherit

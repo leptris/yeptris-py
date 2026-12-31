@@ -284,6 +284,12 @@ is stated, not enforced).
 
 ## Installing the native JSON engine (platform wheels)
 
+The release matrix, platform list and engine pin live in
+`leptris-runtime.toml` (the runtime SSOT); the shared org release and
+smoke workflows in `leptris/.github` build the sdist and every wheel
+from it, gate the artifacts, and publish on a version bump.
+`yeptris.engine_version()` reports the version of the loaded libyeptris.
+
 `pip install yeptris` on macOS (universal2: arm64 + x86_64), manylinux2014
 (x86_64, aarch64, armv7l, i686, ppc64le, s390x; plus riscv64 on
 manylinux_2_34+), musllinux_1_2 (x86_64, aarch64, armv7l, i686) and Windows
