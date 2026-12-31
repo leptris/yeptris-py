@@ -369,9 +369,28 @@ def test_key_syntax_error_inside_struct():
             yjson.decode(bad, type=User)
 
 
+def _medium_users_doc(n=1000):
+    users = [
+        {
+            "id": i + 1,
+            "name": f"User {i}",
+            "email": f"user{i}@example.com",
+            "profile": {
+                "age": 21 + (i % 30),
+                "city": "City",
+                "preferences": {
+                    "theme": "dark" if i else "light",
+                    "notifications": False,
+                },
+            },
+        }
+        for i in range(n)
+    ]
+    return json.dumps({"users": users})
+
+
 def test_typed_decode_of_the_medium_fixture():
-    with open("/Users/mulgogi/src/serialbench/fixtures/medium.json") as f:
-        doc = f.read()
+    doc = _medium_users_doc()
     data = yjson.Decoder(Users).decode(doc)
     assert len(data.users) == 1000
     assert data.users[0].id == 1 and data.users[0].profile.age == 21
