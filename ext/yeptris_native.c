@@ -27,11 +27,15 @@
 #include <Python.h>
 #include <float.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
 #include <windows.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #else
 #include <dlfcn.h>
 #ifndef RTLD_DEFAULT
@@ -51,7 +55,7 @@
 #endif
 
 #define YEP_JP_MAX 1000
-#define YEP_KC 1024
+#define YEP_KC 1024 /* == 1 << YEP_KC_BITS */
 
 /* Free-threaded builds (PEP 703): the process-wide caches are shared
  * by every thread, so each access is a critical section. PyMutex is
@@ -84,6 +88,30 @@ static YEP_INLINE uint64_t yep_scan8(const char* q) {
     uint64_t bs = w ^ 0x5c5c5c5c5c5c5c5cull;
     uint64_t bsl = (bs - 0x0101010101010101ull) & ~bs & 0x8080808080808080ull;
     return ctl | quo | bsl;
+}
+
+/* Index of the FIRST byte (lowest address) whose 0x80 bit is set in a
+ * yep_scan8 mask (0..7), or -1 when the mask is zero. The SWAR mask
+ * sets bit 7 of each offending byte: little-endian reads the lowest
+ * address as the lowest bit, big-endian (s390x) as the highest. */
+static YEP_INLINE int yep_scan8_first(uint64_t m) {
+    if (m == 0) return -1;
+#if defined(_MSC_VER)
+    unsigned long idx;
+#if defined(_M_X64) || defined(_M_ARM64)
+    _BitScanForward64(&idx, m);
+#else
+    if (_BitScanForward(&idx, (unsigned long)(m & 0xffffffffu)) == 0) {
+        _BitScanForward(&idx, (unsigned long)(m >> 32));
+        idx += 32;
+    }
+#endif
+    return (int)(idx >> 3);
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return (int)(__builtin_clzll(m) >> 3);
+#else
+    return (int)(__builtin_ctzll(m) >> 3);
+#endif
 }
 
 /* ---- the UTF-8 view of an exact str ---------------------------------
@@ -179,8 +207,9 @@ typedef struct {
     char* scratch;
     size_t scratch_cap;
     int depth;
-    int err;    /* 0 ok, -1 memory (Python error set), -2 syntax */
+    int err;    /* 0 ok, -1 memory (Python error set), -2 syntax, -3 validation (set) */
     size_t errpos;
+    void* tk;   /* typed decode's error-path context; NULL in the untyped walk */
 } jp;
 
 static PyObject* JSONDecodeError;
@@ -195,26 +224,55 @@ static void jp_ws(jp* j) {
 }
 
 static YEP_INLINE uint64_t yep_key_hash(const char* sp, size_t sl) {
-    /* 8-byte-prefix mix (the leptris nametab trick, item 38): one
-     * safe load of min(8, len) + multiply. */
-    uint64_t k = 0;
+    /* An 8-byte HEAD + 8-byte TAIL fold, one multiply, and the slot
+     * taken from the product's HIGH bits (the leptris nametab trick,
+     * item 38, after #269). The old head-only mix fed the slot
+     * (`h & mask`) from the low bits only, which the multiply never
+     * lets the high input bytes reach: the serialbench large
+     * document's field1/field2/field3 mapped to ONE slot -- every
+     * occurrence a cache miss (a fresh DecodeUTF8, a SipHash on insert,
+     * the sibling's eviction) -- and `prefix_000suffix`..
+     * `prefix_199suffix` all mapped to one slot. Folding the tail and
+     * reading the product's top 10 bits spreads every byte across the
+     * slot (large's 17 keys hit 17 distinct slots; the 200-key prefix
+     * family 184; 5000 `item_00000`.. keys fill 1022 of 1024). */
+    uint64_t a = 0;
     uint64_t take = (uint64_t)sl < 8 ? (uint64_t)sl : 8;
-    memcpy(&k, sp, (size_t)take);
-    k ^= (uint64_t)sl * 0x9E3779B97F4A7C15ull;
-    k *= 0xC2B2AE3D27D4EB4Full;
-    k ^= k >> 29;
-    return k;
+    for (uint64_t i = 0; i < take; i++) a |= (uint64_t)(unsigned char)sp[i] << (8 * i);
+    uint64_t k = a ^ ((uint64_t)sl * 0xBF58476D1CE4E5B9ull);
+    if (sl > 8) {
+        uint64_t b = 0;
+        uint64_t take2 = sl < 16 ? (uint64_t)(sl - 8) : 8;
+        const char* tp = sp + sl - take2;
+        for (uint64_t i = 0; i < take2; i++) b |= (uint64_t)(unsigned char)tp[i] << (8 * i);
+        k ^= b * 0x9E3779B97F4A7C15ull;
+    }
+    return k * 0xC2B2AE3D27D4EB4Full;
 }
 
-/* Lookup-or-intern one UTF-8 span in `tab` (mask = slots - 1). Answers
+/* The direct-mapped slot: the top YEP_KC_BITS of the mixed hash. */
+#define YEP_KC_BITS 10
+static YEP_INLINE unsigned yep_kc_slot(uint64_t h) {
+    return (unsigned)(h >> (64 - YEP_KC_BITS));
+}
+
+/* The cached-key byte compare: short keys dominate, so a byte loop
+ * beats a libc memcmp call (the length is already known equal). */
+static YEP_INLINE int yep_key_eq(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+/* Lookup-or-intern one UTF-8 span in `tab` (YEP_KC slots). Answers
  * a NEW reference; on invalid UTF-8 sets *bad and returns NULL. */
-static YEP_INLINE PyObject* yep_str_intern(kcent* tab, unsigned mask, const char* sp, size_t sl,
-                                           int* bad) {
+static YEP_INLINE PyObject* yep_str_intern(kcent* tab, const char* sp, size_t sl, int* bad) {
     uint64_t h = yep_key_hash(sp, sl);
-    unsigned idx = (unsigned)(h & mask);
+    unsigned idx = yep_kc_slot(h);
     YEP_LOCK(yep_kc_mu);
     kcent* e = &tab[idx];
-    if (e->key != NULL && e->h == h && e->len == (uint32_t)sl && memcmp(e->cp, sp, sl) == 0) {
+    if (e->key != NULL && e->h == h && e->len == (uint32_t)sl && yep_key_eq(e->cp, sp, sl)) {
         PyObject* hit = e->key;
         Py_INCREF(hit);
         YEP_UNLOCK(yep_kc_mu);
@@ -246,16 +304,21 @@ static YEP_INLINE PyObject* yep_str_intern(kcent* tab, unsigned mask, const char
 
 /* The closing quote of a string whose opening quote sits at p[i], or
  * (size_t)-1 (unterminated, a raw control byte, or an escape: the
- * caller hands the escape grammar to the engine kernel). */
-static size_t jp_str_scan(const char* p, size_t len, size_t i) {
+ * caller hands the escape grammar to the engine kernel). The 8-byte
+ * probe's mask resolves its first hit in one ctz (no byte loop for the
+ * common short key/value); a control byte or backslash before a quote
+ * still declines to the kernel. */
+static YEP_INLINE size_t jp_str_scan(const char* p, size_t len, size_t i) {
     size_t k = i + 1;
-    while (k < len) {
-        if (k + 8 <= len) {
-            if (yep_scan8(p + k) == 0) {
-                k += 8;
-                continue;
-            }
+    while (k + 8 <= len) {
+        int idx = yep_scan8_first(yep_scan8(p + k));
+        if (idx >= 0) {
+            size_t at = k + (size_t)idx;
+            return p[at] == '"' ? at : (size_t)-1;
         }
+        k += 8;
+    }
+    while (k < len) {
         unsigned char c = (unsigned char)p[k];
         if (c == '"') return k;
         if (c == '\\' || c < 0x20) return (size_t)-1;
@@ -264,24 +327,44 @@ static size_t jp_str_scan(const char* p, size_t len, size_t i) {
     return (size_t)-1;
 }
 
-static PyObject* jp_str(jp* j, int as_key) {
-    size_t start = j->i, close = 0;
-    int has_esc = 0;
-    const char* sp;
-    size_t sl;
-    close = jp_str_scan(j->p, j->len, start);
-    if (close != (size_t)-1) {
-        sp = j->p + start + 1;
-        sl = close - start - 1;
-        j->i = close + 1;
-        goto make;
+/* Turn a validated raw UTF-8 span into the str object: a key rides the
+ * intern table (one DecodeUTF8 per distinct key, ever), a value decodes
+ * directly. Shared by the inline no-escape path and the escape kernel. */
+static YEP_INLINE PyObject* jp_str_make(jp* j, const char* sp, size_t sl, int as_key,
+                                        size_t start) {
+    if (yep_cache_mode == 0 && as_key && sl <= YEP_KEY_MAX) {
+        int bad = 0;
+        PyObject* s = yep_str_intern(yep_kc, sp, sl, &bad);
+        if (s != NULL || bad) {
+            if (bad) {
+                j->err = -2;
+                j->errpos = start;
+            }
+            return s;
+        }
     }
-    /* escapes or a rejection: the engine kernel's grammar */
+    PyObject* s = PyUnicode_DecodeUTF8(sp, (Py_ssize_t)sl, NULL);
+    if (s == NULL) {
+        PyErr_Clear();
+        j->err = -2;
+        j->errpos = start;
+        return NULL;
+    }
+    return s;
+}
+
+/* Escapes or a scan rejection: the engine kernel owns the grammar and
+ * the error position, then the span materializes through jp_str_make. */
+static PyObject* jp_str_slow(jp* j, size_t start, int as_key) {
+    size_t close = 0;
+    int has_esc = 0;
     if (!yep_json_string(j->p, j->len, &j->i, &close, &has_esc)) {
         j->err = -2;
         j->errpos = start;
         return NULL;
     }
+    const char* sp;
+    size_t sl;
     if (has_esc) {
         uint32_t span = (uint32_t)(close - start - 1);
         if ((size_t)span + 1 > j->scratch_cap) {
@@ -298,27 +381,15 @@ static PyObject* jp_str(jp* j, int as_key) {
         sp = j->p + start + 1;
         sl = close - start - 1;
     }
-make:;
-    int bad = 0;
-    PyObject* s = NULL;
-    if (yep_cache_mode == 0 && as_key && sl <= YEP_KEY_MAX) {
-        s = yep_str_intern(yep_kc, YEP_KC - 1, sp, sl, &bad);
-    }
-    if (s != NULL || bad) {
-        if (bad) {
-            j->err = -2;
-            j->errpos = start;
-        }
-        return s;
-    }
-    s = PyUnicode_DecodeUTF8(sp, (Py_ssize_t)sl, NULL);
-    if (s == NULL) {
-        PyErr_Clear();
-        j->err = -2;
-        j->errpos = start;
-        return NULL;
-    }
-    return s;
+    return jp_str_make(j, sp, sl, as_key, start);
+}
+
+static YEP_INLINE PyObject* jp_str(jp* j, int as_key) {
+    size_t start = j->i;
+    size_t close = jp_str_scan(j->p, j->len, start);
+    if (close == (size_t)-1) return jp_str_slow(j, start, as_key);
+    j->i = close + 1;
+    return jp_str_make(j, j->p + start + 1, close - start - 1, as_key, start);
 }
 
 static PyObject* jp_num(jp* j) {
@@ -400,22 +471,65 @@ static PyObject* jp_num(jp* j) {
 }
 
 static PyObject* jp_value_slow(jp* j);
-/* A value at the cursor: the compact scalar cases (a string, a
- * non-negative number) settle without the dispatch call; everything
- * else -- containers, whitespace, literals, signs, errors -- takes
- * jp_value_slow. */
+
+/* The delimiter set after a literal token (the same set the inline
+ * literal fast path and the slow path's old check used). */
+static YEP_INLINE int jp_delim(char d) {
+    return d == ',' || d == ']' || d == '}' || d == ':' || d == ' ' || d == '\t' || d == '\n' ||
+           d == '\r';
+}
+
+/* The literal words true / false / null: the common spelling settles
+ * inline (one compare + one delimiter test); anything else takes the
+ * engine kernel for the exact grammar verdict and error position. */
+static YEP_INLINE PyObject* jp_literal(jp* j, char c) {
+    const char* p = j->p;
+    size_t i = (size_t)j->i, len = j->len;
+    size_t w = c == 't' ? 4 : (c == 'f' ? 5 : 4);
+    if (len - i >= w) {
+        int ok;
+        if (c == 't') ok = p[i + 1] == 'r' && p[i + 2] == 'u' && p[i + 3] == 'e';
+        else if (c == 'f') ok = p[i + 1] == 'a' && p[i + 2] == 'l' && p[i + 3] == 's' && p[i + 4] == 'e';
+        else ok = p[i + 1] == 'u' && p[i + 2] == 'l' && p[i + 3] == 'l';
+        if (ok && (i + w >= len || jp_delim(p[i + w]))) {
+            j->i = i + w;
+            if (c == 't') Py_RETURN_TRUE;
+            if (c == 'f') Py_RETURN_FALSE;
+            Py_RETURN_NONE;
+        }
+    }
+    const char* word = c == 't' ? "true" : (c == 'f' ? "false" : "null");
+    if (!yep_json_literal(p, len, &j->i, word)) {
+        j->err = -2;
+        j->errpos = j->i;
+        return NULL;
+    }
+    if (c == 't') Py_RETURN_TRUE;
+    if (c == 'f') Py_RETURN_FALSE;
+    Py_RETURN_NONE;
+}
+
+static PyObject* jp_object(jp* j);
+static PyObject* jp_array(jp* j);
+
+/* A value at the cursor: the compact cases (a string, a number,
+ * either container opener, a literal word) settle without the dispatch
+ * call; everything else -- whitespace, NaN/Infinity, signs that are
+ * not numbers, errors -- takes jp_value_slow. */
 static YEP_INLINE PyObject* jp_value(jp* j) {
     if (j->depth >= YEP_JP_MAX) { j->err = -2; j->errpos = j->i; return NULL; }
     if (j->i < j->len) {
         char c = j->p[j->i];
         if (c == '"') return jp_str(j, 0);
         if (c >= '0' && c <= '9') return jp_num(j);
+        if (c == '{') return jp_object(j);
+        if (c == '[') return jp_array(j);
+        if (c == 't' || c == 'f' || c == 'n') return jp_literal(j, c);
+        if (c == '-' && j->i + 1 < j->len && (unsigned char)(j->p[j->i + 1] - '0') < 10)
+            return jp_num(j);
     }
     return jp_value_slow(j);
 }
-
-static PyObject* jp_object(jp* j);
-static PyObject* jp_array(jp* j);
 
 static YEP_INLINE int jp_is_ws(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
@@ -476,25 +590,87 @@ fail:
     return NULL;
 }
 
+/* Materialize a completed array into ONE exact-size list. PyList_Append
+ * grows CPython's list by an eighth per step (from 0 to 10000: ~66
+ * reallocs, ~640 KB of pointer copies per parse of the serialbench
+ * large document) and INCREF/DECREFs every element; a doubling
+ * pointer vector plus PyList_New(n) copies each slot once and hands the
+ * reference straight over. 16 slots ride the stack (most arrays are 3). */
+#if defined(Py_LIMITED_API)
+#define YEP_LIST_SET_ITEM(l, i, v) PyList_SetItem((l), (i), (v))
+#else
+#define YEP_LIST_SET_ITEM(l, i, v) (PyList_SET_ITEM((l), (i), (v)), 0)
+#endif
+
+#define YEP_VEC_STACK 16
+
+/* Append v (stealing nothing; the vector takes the caller's reference);
+ * 0 on success, -1 with MemoryError set. */
+static YEP_INLINE int jp_vec_push(PyObject*** vecp, PyObject** stack, size_t* len, size_t* cap,
+                                  PyObject* v) {
+    if (*len == *cap) {
+        size_t ncap = *cap * 2;
+        PyObject** nv;
+        if (*vecp == stack) {
+            nv = (PyObject**)malloc(ncap * sizeof(PyObject*));
+            if (nv == NULL) { PyErr_NoMemory(); return -1; }
+            memcpy(nv, stack, *len * sizeof(PyObject*));
+        } else {
+            nv = (PyObject**)realloc(*vecp, ncap * sizeof(PyObject*));
+            if (nv == NULL) { PyErr_NoMemory(); return -1; }
+        }
+        *vecp = nv;
+        *cap = ncap;
+    }
+    (*vecp)[(*len)++] = v;
+    return 0;
+}
+
+static void jp_vec_release(PyObject** vec, PyObject** stack, size_t len) {
+    for (size_t k = 0; k < len; k++) Py_DECREF(vec[k]);
+    if (vec != stack) free(vec);
+}
+
+/* Materialize into an exact-size list, consuming every reference; on
+ * failure (MemoryError set) every element is released and NULL returns. */
+static PyObject* jp_vec_tolist(PyObject** vec, PyObject** stack, size_t len) {
+    PyObject* a = PyList_New((Py_ssize_t)len);
+    if (a == NULL) { jp_vec_release(vec, stack, len); return NULL; }
+    for (size_t k = 0; k < len; k++) {
+        if (YEP_LIST_SET_ITEM(a, (Py_ssize_t)k, vec[k]) < 0) {
+            /* PyList_SetItem steals only on success: release what it did not */
+            for (size_t r = k; r < len; r++) Py_DECREF(vec[r]);
+            Py_DECREF(a);
+            if (vec != stack) free(vec);
+            return NULL;
+        }
+    }
+    if (vec != stack) free(vec);
+    return a;
+}
+
 static PyObject* jp_array(jp* j) {
     j->i++;
     j->depth++;
-    PyObject* a = PyList_New(0);
-    if (a == NULL) { j->err = -1; j->depth--; return NULL; }
     if (j->i < j->len) {
         char c = j->p[j->i];
-        if (c == ']') { j->i++; j->depth--; return a; }
+        if (c == ']') { j->i++; j->depth--; return PyList_New(0); }
         if (jp_is_ws(c)) {
             jp_ws(j);
-            if (j->i < j->len && j->p[j->i] == ']') { j->i++; j->depth--; return a; }
+            if (j->i < j->len && j->p[j->i] == ']') { j->i++; j->depth--; return PyList_New(0); }
         }
     }
+    PyObject* items[YEP_VEC_STACK];
+    PyObject** vec = items;
+    size_t len = 0, cap = YEP_VEC_STACK;
     for (;;) {
         PyObject* v = jp_value(j);
         if (v == NULL) goto fail;
-        int rc = PyList_Append(a, v);
-        Py_DECREF(v);
-        if (rc < 0) { j->err = -1; goto fail; }
+        if (jp_vec_push(&vec, items, &len, &cap, v) < 0) {
+            Py_DECREF(v);
+            j->err = -1;
+            goto fail;
+        }
         if (j->i >= j->len) { j->err = -2; j->errpos = j->i; goto fail; }
         char sep = j->p[j->i];
         if (sep == ',') { j->i++; continue; }
@@ -508,10 +684,14 @@ static PyObject* jp_array(jp* j) {
         j->errpos = j->i;
         goto fail;
     }
-    j->depth--;
-    return a;
+    {
+        PyObject* a = jp_vec_tolist(vec, items, len);
+        j->depth--;
+        if (a == NULL) { j->err = -1; return NULL; }
+        return a;
+    }
 fail:
-    Py_DECREF(a);
+    jp_vec_release(vec, items, len);
     j->depth--;
     return NULL;
 }
@@ -524,31 +704,7 @@ static PyObject* jp_value_slow(jp* j) {
     if (c == '{') return jp_object(j);
     if (c == '[') return jp_array(j);
     if (c == '"') return jp_str(j, 0);
-    if (c == 't' || c == 'f' || c == 'n') {
-        /* the literal words plus the kernel's delimiter set, inline */
-        const char* p = j->p;
-        size_t i = (size_t)j->i, len = j->len;
-        size_t w = c == 't' ? 4 : (c == 'f' ? 5 : 4);
-        const char* word = c == 't' ? "true" : (c == 'f' ? "false" : "null");
-        if (len - i >= w && memcmp(p + i, word, w) == 0) {
-            char d = i + w < len ? p[i + w] : 0;
-            if (i + w >= len || d == ' ' || d == '\t' || d == '\n' || d == '\r' || d == ',' ||
-                d == ']' || d == '}' || d == ':') {
-                j->i = i + w;
-                if (c == 't') Py_RETURN_TRUE;
-                if (c == 'f') Py_RETURN_FALSE;
-                Py_RETURN_NONE;
-            }
-        }
-        if (!yep_json_literal(p, len, &j->i, word)) {
-            j->err = -2;
-            j->errpos = j->i;
-            return NULL;
-        }
-        if (c == 't') Py_RETURN_TRUE;
-        if (c == 'f') Py_RETURN_FALSE;
-        Py_RETURN_NONE;
-    }
+    if (c == 't' || c == 'f' || c == 'n') return jp_literal(j, c);
     if (c == 'N' || c == 'I') {
         /* json.loads' non-standard constants (accepted by default):
          * NaN, Infinity — RFC 8259 rejects them, parity keeps them */
@@ -585,10 +741,13 @@ static PyObject* loads_error(jp* j, const char* data, Py_ssize_t dlen) {
     return exc; /* NULL propagates the call failure */
 }
 
-static PyObject* yep_loads_impl(PyObject* obj) {
-    const char* data;
-    Py_ssize_t dlen;
-    PyObject* keepalive = NULL;
+/* The input door shared by loads() and the typed decode: a str rides
+ * its UTF-8 buffer zero-copy when the runtime exports the view, bytes
+ * ride theirs; *keepalive carries the copied buffer that must outlive
+ * the walk. Returns 1 on success, 0 with a Python error set. */
+static int yep_input_view(PyObject* obj, const char** data, Py_ssize_t* dlen,
+                          PyObject** keepalive) {
+    *keepalive = NULL;
     if (PyUnicode_CheckExact(obj)) {
         /* the zero-copy UTF-8 view when the runtime exports it; the
          * copying AsUTF8String door is the fallback */
@@ -597,36 +756,45 @@ static PyObject* yep_loads_impl(PyObject* obj) {
         yep_resolve_utf8();
         if (yep_utf8_sym != NULL) {
             p = yep_utf8_sym(obj, &n);
-            if (p == NULL) return NULL; /* a lone surrogate: UnicodeEncodeError */
+            if (p == NULL) return 0; /* a lone surrogate: UnicodeEncodeError */
         }
         if (p != NULL) {
-            data = p;
-            dlen = n;
+            *data = p;
+            *dlen = n;
         } else {
-            keepalive = PyUnicode_AsUTF8String(obj);
-            if (keepalive == NULL) return NULL;
-            data = PyBytes_AsString(keepalive);
-            dlen = PyBytes_Size(keepalive);
+            *keepalive = PyUnicode_AsUTF8String(obj);
+            if (*keepalive == NULL) return 0;
+            *data = PyBytes_AsString(*keepalive);
+            *dlen = PyBytes_Size(*keepalive);
         }
     } else if (PyUnicode_Check(obj)) {
-        keepalive = PyUnicode_AsUTF8String(obj);
-        if (keepalive == NULL) return NULL;
-        data = PyBytes_AsString(keepalive);
-        dlen = PyBytes_Size(keepalive);
+        *keepalive = PyUnicode_AsUTF8String(obj);
+        if (*keepalive == NULL) return 0;
+        *data = PyBytes_AsString(*keepalive);
+        *dlen = PyBytes_Size(*keepalive);
     } else if (PyBytes_Check(obj)) {
-        data = PyBytes_AsString(obj); /* limited-API safe (abi3 wheels) */
-        dlen = PyBytes_Size(obj);
-        if (data == NULL) return NULL;
+        *data = PyBytes_AsString(obj); /* limited-API safe (abi3 wheels) */
+        *dlen = PyBytes_Size(obj);
+        if (*data == NULL) return 0;
     } else {
         PyErr_SetString(PyExc_TypeError, "loads() expects str or bytes");
-        return NULL;
+        return 0;
     }
+    return 1;
+}
+
+static PyObject* yep_loads_impl(PyObject* obj) {
+    const char* data = NULL;
+    Py_ssize_t dlen = 0;
+    PyObject* keepalive = NULL;
+    if (!yep_input_view(obj, &data, &dlen, &keepalive)) return NULL;
     jp j;
     j.scratch = NULL;
     j.scratch_cap = 0;
     j.depth = 0;
     j.err = 0;
     j.errpos = 0;
+    j.tk = NULL;
     j.p = data;
     j.len = (size_t)dlen;
     j.i = 0;
@@ -863,6 +1031,844 @@ static PyObject* py_json_dumps(PyObject* self, PyObject* args, PyObject* kwargs)
     Py_DECREF(wire);
     Py_DECREF(mod);
     return out;
+}
+
+/* ---- typed decode: the Struct-shaped lane (yeptris-py#269) ----------
+ *
+ * decode(data, type) walks the same grammar with a compiled type
+ * schema: a declared Struct decodes straight into the class's slots
+ * (PyType_GetSlot(tp, Py_tp_alloc) -- __init__ skipped), JSON keys are
+ * matched against the schema's field names in bytes (no key str
+ * objects, no dicts, no hashing), and values convert to the declared
+ * types on arrival. The untyped materializer stays the SK_ANY and the
+ * unknown-field path, so the two lanes share one JSON contract. */
+
+typedef enum {
+    SK_ANY = 0,
+    SK_NONE,
+    SK_BOOL,
+    SK_INT,
+    SK_FLOAT,
+    SK_STR,
+    SK_LIST,
+    SK_DICT,
+    SK_STRUCT
+} sk_kind;
+
+typedef struct sk_node sk_node;
+
+struct sk_node {
+    unsigned char kind;
+    unsigned char nullable;
+    sk_node* elem;        /* SK_LIST element / SK_DICT value type */
+    PyObject* cls;        /* SK_STRUCT: the declared class (owned) */
+    allocfunc alloc;      /* SK_STRUCT: tp_alloc (compiled once) */
+    int nfields;
+    int fcap;             /* field index table size (power of two) */
+    int fshift;           /* 64 - log2(fcap) */
+    PyObject** fnames;    /* owned: field name str objects */
+    char** fbytes;        /* owned: field name UTF-8 bytes, NUL-terminated */
+    size_t* flens;
+    uint64_t* fhashes;
+    int* fslot;           /* open addressing: field index, -1 empty */
+    sk_node** ftypes;
+    PyObject** fdefaults; /* owned ref, or NULL when the field is required */
+    PyObject** fsets;     /* owned: the field's descriptor (slot member), or NULL */
+    descrsetfunc* fset_fn; /* cached tp_descr_set: PyObject_SetAttr without the lookup */
+};
+
+static const char* sk_type_name(unsigned char kind) {
+    switch (kind) {
+    case SK_ANY: return "any";
+    case SK_NONE: return "null";
+    case SK_BOOL: return "bool";
+    case SK_INT: return "int";
+    case SK_FLOAT: return "float";
+    case SK_STR: return "str";
+    case SK_LIST: return "list";
+    case SK_DICT: return "dict";
+    case SK_STRUCT: return "object";
+    }
+    return "value";
+}
+
+static void sk_clear(sk_node* s) {
+    if (s == NULL) return;
+    sk_clear(s->elem);
+    Py_CLEAR(s->cls);
+    if (s->fnames != NULL) {
+        for (int i = 0; i < s->nfields; i++) {
+            Py_CLEAR(s->fnames[i]);
+            if (s->fdefaults != NULL) Py_CLEAR(s->fdefaults[i]);
+            if (s->fsets != NULL) Py_CLEAR(s->fsets[i]);
+            if (s->ftypes != NULL) sk_clear(s->ftypes[i]);
+        }
+    }
+}
+
+static void sk_free(sk_node* s) {
+    if (s == NULL) return;
+    sk_clear(s);
+    sk_free(s->elem);
+    if (s->fnames != NULL) {
+        for (int i = 0; i < s->nfields; i++) {
+            if (s->fbytes != NULL) free(s->fbytes[i]);
+            if (s->ftypes != NULL) sk_free(s->ftypes[i]);
+        }
+        free(s->fnames);
+        free(s->fbytes);
+        free(s->flens);
+        free(s->fhashes);
+        free(s->fslot);
+        free(s->ftypes);
+        free(s->fdefaults);
+        free(s->fsets);
+        free(s->fset_fn);
+    }
+    free(s);
+}
+
+static int sk_traverse(sk_node* s, visitproc visit, void* arg) {
+    if (s == NULL) return 0;
+    Py_VISIT(s->cls);
+    int vr = sk_traverse(s->elem, visit, arg);
+    if (vr) return vr;
+    if (s->fnames != NULL) {
+        for (int i = 0; i < s->nfields; i++) {
+            Py_VISIT(s->fnames[i]);
+            if (s->fdefaults != NULL) Py_VISIT(s->fdefaults[i]);
+            if (s->fsets != NULL) Py_VISIT(s->fsets[i]);
+            if (s->ftypes != NULL) {
+                vr = sk_traverse(s->ftypes[i], visit, arg);
+                if (vr) return vr;
+            }
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    PyObject_HEAD
+    sk_node* root;
+} SchemaObject;
+
+static PyTypeObject* SchemaType = NULL;
+
+static void schema_dealloc(PyObject* self) {
+    SchemaObject* s = (SchemaObject*)self;
+    PyObject_GC_UnTrack(self);
+    sk_free(s->root);
+    s->root = NULL;
+    PyObject_GC_Del(self);
+}
+
+static int schema_traverse(PyObject* self, visitproc visit, void* arg) {
+    SchemaObject* s = (SchemaObject*)self;
+    return sk_traverse(s->root, visit, arg);
+}
+
+static int schema_clear(PyObject* self) {
+    SchemaObject* s = (SchemaObject*)self;
+    sk_clear(s->root);
+    return 0;
+}
+
+static PyType_Slot schema_slots[] = {
+    {Py_tp_dealloc, (void*)schema_dealloc},
+    {Py_tp_traverse, (void*)schema_traverse},
+    {Py_tp_clear, (void*)schema_clear},
+    {0, NULL},
+};
+
+static PyType_Spec schema_spec = {
+    "yeptris._native.Schema",
+    sizeof(SchemaObject),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    schema_slots,
+};
+
+static sk_node* sk_compile(PyObject* desc);
+
+static sk_node* sk_bad_desc(const char* why) {
+    PyErr_Format(PyExc_TypeError, "bad typed-decode schema: %s", why);
+    return NULL;
+}
+
+static sk_node* sk_compile(PyObject* desc) {
+    if (desc == NULL || !PyTuple_Check(desc) || PyTuple_Size(desc) < 1)
+        return sk_bad_desc("descriptor must be a tuple");
+    long kind = PyLong_AsLong(PyTuple_GetItem(desc, 0));
+    if (kind == -1 && PyErr_Occurred()) return NULL;
+    if (kind == 9) { /* nullable wrapper: T | None */
+        if (PyTuple_Size(desc) != 2) return sk_bad_desc("nullable takes one type");
+        sk_node* inner = sk_compile(PyTuple_GetItem(desc, 1));
+        if (inner == NULL) return NULL;
+        inner->nullable = 1;
+        return inner;
+    }
+    if (kind < SK_ANY || kind > SK_STRUCT) return sk_bad_desc("unknown kind");
+    Py_ssize_t n = PyTuple_Size(desc);
+    sk_node* s = (sk_node*)calloc(1, sizeof(sk_node));
+    if (s == NULL) { PyErr_NoMemory(); return NULL; }
+    s->kind = (unsigned char)kind;
+    if (kind == SK_LIST || kind == SK_DICT) {
+        if (n != 2) { sk_free(s); return sk_bad_desc("container takes one element type"); }
+        s->elem = sk_compile(PyTuple_GetItem(desc, 1));
+        if (s->elem == NULL) { free(s); return NULL; }
+        return s;
+    }
+    if (kind == SK_STRUCT) {
+        if (n != 3) { free(s); return sk_bad_desc("struct wants (cls, fields)"); }
+        PyObject* cls = PyTuple_GetItem(desc, 1);
+        PyObject* fields = PyTuple_GetItem(desc, 2);
+        if (cls == NULL || !PyType_Check(cls) || fields == NULL || !PyTuple_Check(fields)) {
+            free(s);
+            return sk_bad_desc("struct wants a class and a field tuple");
+        }
+        Py_ssize_t nf = PyTuple_Size(fields);
+        size_t nf1 = nf > 0 ? (size_t)nf : 1;
+        s->nfields = (int)nf;
+        s->fnames = (PyObject**)calloc(nf1, sizeof(PyObject*));
+        s->fbytes = (char**)calloc(nf1, sizeof(char*));
+        s->flens = (size_t*)calloc(nf1, sizeof(size_t));
+        s->fhashes = (uint64_t*)calloc(nf1, sizeof(uint64_t));
+        s->ftypes = (sk_node**)calloc(nf1, sizeof(sk_node*));
+        s->fdefaults = (PyObject**)calloc(nf1, sizeof(PyObject*));
+        s->fsets = (PyObject**)calloc(nf1, sizeof(PyObject*));
+        s->fset_fn = (descrsetfunc*)calloc(nf1, sizeof(descrsetfunc));
+        if (!s->fnames || !s->fbytes || !s->flens || !s->fhashes || !s->ftypes ||
+            !s->fdefaults || !s->fsets || !s->fset_fn) {
+            PyErr_NoMemory();
+            sk_free(s);
+            return NULL;
+        }
+        Py_INCREF(cls);
+        s->cls = cls;
+        s->alloc = (allocfunc)PyType_GetSlot((PyTypeObject*)cls, Py_tp_alloc);
+        if (s->alloc == NULL) {
+            PyErr_SetString(PyExc_TypeError, "struct class has no tp_alloc slot");
+            sk_free(s);
+            return NULL;
+        }
+        for (Py_ssize_t i = 0; i < nf; i++) {
+            PyObject* f = PyTuple_GetItem(fields, i);
+            if (f == NULL || !PyTuple_Check(f)) { sk_free(s); return sk_bad_desc("field wants a tuple"); }
+            Py_ssize_t fn = PyTuple_Size(f);
+            if (fn < 2 || fn > 3) { sk_free(s); return sk_bad_desc("field wants (name, type[, default])"); }
+            PyObject* name = PyTuple_GetItem(f, 0);
+            if (name == NULL || !PyUnicode_Check(name)) { sk_free(s); return sk_bad_desc("field name must be str"); }
+            Py_ssize_t blen = 0;
+            PyObject* keep = NULL;
+            const char* bp = yep_str_utf8(name, &blen, &keep);
+            if (bp == NULL) {
+                Py_XDECREF(keep);
+                sk_free(s);
+                return NULL; /* the UnicodeEncodeError is the error */
+            }
+            s->fbytes[i] = (char*)malloc((size_t)blen + 1);
+            if (s->fbytes[i] == NULL) {
+                Py_XDECREF(keep);
+                PyErr_NoMemory();
+                sk_free(s);
+                return NULL;
+            }
+            for (Py_ssize_t k = 0; k < blen; k++) s->fbytes[i][k] = bp[k];
+            s->fbytes[i][blen] = 0;
+            Py_XDECREF(keep);
+            s->flens[i] = (size_t)blen;
+            s->fhashes[i] = yep_key_hash(s->fbytes[i], (size_t)blen);
+            Py_INCREF(name);
+            s->fnames[i] = name;
+            s->ftypes[i] = sk_compile(PyTuple_GetItem(f, 1));
+            if (s->ftypes[i] == NULL) { sk_free(s); return NULL; }
+            if (fn == 3) {
+                PyObject* d = PyTuple_GetItem(f, 2);
+                Py_INCREF(d);
+                s->fdefaults[i] = d;
+            }
+            /* The field's descriptor (a slot's member_descriptor for a
+             * declared Struct): its tp_descr_set stores into the slot
+             * directly -- PyObject_SetAttr would re-run the type-dict
+             * lookup on every field of every instance. */
+            PyObject* descr = PyObject_GetAttr(cls, name);
+            if (descr != NULL) {
+                descrsetfunc set = (descrsetfunc)PyType_GetSlot(Py_TYPE(descr), Py_tp_descr_set);
+                if (set != NULL) {
+                    s->fsets[i] = descr;
+                    s->fset_fn[i] = set;
+                } else {
+                    /* 3.9: PyType_GetSlot refuses static types (member_descriptor);
+                     * PyObject_SetAttr owns the field there */
+                    PyErr_Clear();
+                    Py_DECREF(descr);
+                }
+            } else {
+                PyErr_Clear(); /* no descriptor: PyObject_SetAttr owns the field */
+            }
+        }
+        int cap = 4;
+        while (cap < nf * 2) cap <<= 1;
+        s->fcap = cap;
+        int shift = 64;
+        for (int c = cap; c > 1; c >>= 1) shift--;
+        s->fshift = shift;
+        s->fslot = (int*)malloc((size_t)cap * sizeof(int));
+        if (s->fslot == NULL) { PyErr_NoMemory(); sk_free(s); return NULL; }
+        for (int k = 0; k < cap; k++) s->fslot[k] = -1;
+        for (Py_ssize_t i = 0; i < nf; i++) {
+            uint64_t h = s->fhashes[i];
+            unsigned mask = (unsigned)cap - 1;
+            unsigned slot = (unsigned)(h >> s->fshift);
+            for (;;) {
+                int fi = s->fslot[slot];
+                if (fi < 0) { s->fslot[slot] = (int)i; break; }
+                if (s->fhashes[fi] == h && s->flens[fi] == s->flens[i] &&
+                    yep_key_eq(s->fbytes[fi], s->fbytes[i], s->flens[i])) {
+                    PyErr_Format(PyExc_TypeError, "duplicate struct field '%s'", s->fbytes[i]);
+                    sk_free(s);
+                    return NULL;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        return s;
+    }
+    return s;
+}
+
+static YEP_INLINE int sk_field(const sk_node* s, const char* sp, size_t sl) {
+    if (s->fcap == 0) return -1;
+    uint64_t h = yep_key_hash(sp, sl);
+    unsigned mask = (unsigned)s->fcap - 1;
+    unsigned slot = (unsigned)(h >> s->fshift);
+    for (;;) {
+        int fi = s->fslot[slot];
+        if (fi < 0) return -1;
+        if (s->fhashes[fi] == h && s->flens[fi] == sl && yep_key_eq(s->fbytes[fi], sp, sl))
+            return fi;
+        slot = (slot + 1) & mask;
+    }
+}
+
+/* Error path only: one frame per open container (a field-index is
+ * patched into the struct frame around its value; list frames carry
+ * the element index), rendered at failure as $.users[2].profile.age. */
+#define YEP_TK_FRAMES 64
+
+typedef struct {
+    const sk_node* s;
+    int field;
+    Py_ssize_t index;
+    int is_list;
+} tkframe;
+
+typedef struct {
+    tkframe frames[YEP_TK_FRAMES];
+    int depth;
+} tkctx;
+
+static void tk_path_format(tkctx* c, char* out, size_t cap) {
+    size_t n = 0;
+    if (cap > 1) out[n++] = '$';
+    for (int k = 0; k < c->depth && n + 2 < cap; k++) {
+        if (c->frames[k].is_list) {
+            int w = snprintf(out + n, cap - n, "[%zd]", c->frames[k].index);
+            if (w > 0) n += (size_t)w;
+            if (n >= cap) { n = cap - 1; break; }
+        } else if (c->frames[k].field >= 0) {
+            const sk_node* s = c->frames[k].s;
+            int fi = c->frames[k].field;
+            size_t fl = s->flens[fi];
+            if (n + 1 + fl + 1 < cap) {
+                out[n++] = '.';
+                for (size_t q = 0; q < fl; q++) out[n++] = s->fbytes[fi][q];
+            }
+        }
+    }
+    out[n < cap ? n : cap - 1] = 0;
+}
+
+static PyObject* tk_raise(jp* j, const char* msg_in, size_t at) {
+    char path[256];
+    tkctx* c = (tkctx*)j->tk;
+    if (c != NULL) tk_path_format(c, path, sizeof(path));
+    else snprintf(path, sizeof(path), "$");
+    char msg[512];
+    snprintf(msg, sizeof(msg), "%s - at %s", msg_in, path);
+    j->err = -3;
+    j->errpos = at;
+    PyObject* mod = yep_json_mod_get();
+    if (mod == NULL) return NULL;
+    PyObject* ve = PyObject_GetAttrString(mod, "ValidationError");
+    Py_DECREF(mod);
+    if (ve == NULL) return NULL;
+    PyObject* doc = PyUnicode_DecodeUTF8(j->p, (Py_ssize_t)j->len, "replace");
+    if (doc == NULL) { Py_DECREF(ve); return NULL; }
+    PyObject* exc = PyObject_CallFunction(ve, "snO", msg, (Py_ssize_t)at, doc);
+    Py_DECREF(doc);
+    if (exc == NULL) { Py_DECREF(ve); return NULL; }
+    PyErr_SetObject(ve, exc);
+    Py_DECREF(ve);
+    Py_DECREF(exc);
+    return NULL;
+}
+
+/* A valid JSON value of the wrong type: let the untyped walk parse it
+ * first so a malformed token stays a JSONDecodeError, then report the
+ * mismatch with the actual Python type's name. */
+static PyObject* tk_mismatch(jp* j, const sk_node* s, size_t at) {
+    PyObject* v = jp_value(j);
+    if (v == NULL) return NULL;
+    const char* got;
+    if (Py_TYPE(v) == &PyUnicode_Type) got = "str";
+    else if (Py_TYPE(v) == &PyLong_Type) got = "int";
+    else if (Py_TYPE(v) == &PyFloat_Type) got = "float";
+    else if (Py_TYPE(v) == &PyBool_Type) got = "bool";
+    else if (Py_TYPE(v) == &PyList_Type) got = "list";
+    else if (Py_TYPE(v) == &PyDict_Type) got = "dict";
+    else if (v == Py_None) got = "null";
+    else got = "value";
+    char what[192];
+    snprintf(what, sizeof(what), "expected %s, got %s", sk_type_name(s->kind), got);
+    Py_DECREF(v);
+    return tk_raise(j, what, at);
+}
+
+static PyObject* tk_value(jp* j, const sk_node* s);
+
+static PyObject* tk_list(jp* j, const sk_node* s) {
+    j->i++;
+    j->depth++;
+    tkctx* c = (tkctx*)j->tk;
+    int pushed = 0;
+    if (c != NULL && c->depth < YEP_TK_FRAMES) {
+        tkframe* f = &c->frames[c->depth++];
+        f->s = s;
+        f->is_list = 1;
+        f->index = 0;
+        f->field = -1;
+        pushed = 1;
+    }
+    if (j->i < j->len) {
+        char ch = j->p[j->i];
+        if (ch == ']') {
+            j->i++;
+            if (pushed) c->depth--;
+            j->depth--;
+            return PyList_New(0);
+        }
+        if (jp_is_ws(ch)) {
+            jp_ws(j);
+            if (j->i < j->len && j->p[j->i] == ']') {
+                j->i++;
+                if (pushed) c->depth--;
+                j->depth--;
+                return PyList_New(0);
+            }
+        }
+    }
+    PyObject* items[YEP_VEC_STACK];
+    PyObject** vec = items;
+    size_t len = 0, cap = YEP_VEC_STACK;
+    for (;;) {
+        if (pushed) c->frames[c->depth - 1].index = (Py_ssize_t)len;
+        PyObject* v = tk_value(j, s->elem);
+        if (v == NULL) goto fail;
+        if (len == cap) {
+            size_t ncap = cap * 2;
+            PyObject** nv;
+            if (vec == items) {
+                nv = (PyObject**)malloc(ncap * sizeof(PyObject*));
+                if (nv == NULL) { Py_DECREF(v); PyErr_NoMemory(); goto fail_mem; }
+                memcpy(nv, items, len * sizeof(PyObject*));
+            } else {
+                nv = (PyObject**)realloc(vec, ncap * sizeof(PyObject*));
+                if (nv == NULL) { Py_DECREF(v); PyErr_NoMemory(); goto fail_mem; }
+            }
+            vec = nv;
+            cap = ncap;
+        }
+        vec[len++] = v;
+        if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+        if (j->i >= j->len) { j->err = -2; j->errpos = j->i; goto fail; }
+        char sep = j->p[j->i];
+        if (sep == ',') { j->i++; continue; }
+        if (sep == ']') { j->i++; break; }
+        j->err = -2;
+        j->errpos = j->i;
+        goto fail;
+    }
+    {
+        PyObject* a = jp_vec_tolist(vec, items, len);
+        if (pushed) c->depth--;
+        j->depth--;
+        if (a == NULL) { j->err = -1; return NULL; }
+        return a;
+    }
+fail_mem:
+    j->err = -1;
+fail:
+    jp_vec_release(vec, items, len);
+    if (pushed) c->depth--;
+    j->depth--;
+    return NULL;
+}
+
+static PyObject* tk_dict(jp* j, const sk_node* s) {
+    j->i++;
+    j->depth++;
+    PyObject* d = PyDict_New();
+    if (d == NULL) { j->depth--; j->err = -1; return NULL; }
+    if (j->i < j->len) {
+        char ch = j->p[j->i];
+        if (ch == '}') { j->i++; j->depth--; return d; }
+        if (jp_is_ws(ch)) {
+            jp_ws(j);
+            if (j->i < j->len && j->p[j->i] == '}') { j->i++; j->depth--; return d; }
+        }
+    }
+    for (;;) {
+        if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+        if (j->i >= j->len || j->p[j->i] != '"') { j->err = -2; j->errpos = j->i; goto fail; }
+        PyObject* key = jp_str(j, 0);
+        if (key == NULL) goto fail;
+        if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+        if (j->i >= j->len || j->p[j->i] != ':') {
+            Py_DECREF(key);
+            j->err = -2;
+            j->errpos = j->i;
+            goto fail;
+        }
+        j->i++;
+        PyObject* val = tk_value(j, s->elem);
+        if (val == NULL) { Py_DECREF(key); goto fail; }
+        int rc = PyDict_SetItem(d, key, val);
+        Py_DECREF(key);
+        Py_DECREF(val);
+        if (rc < 0) { j->err = -1; goto fail; }
+        if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+        if (j->i >= j->len) { j->err = -2; j->errpos = j->i; goto fail; }
+        char sep = j->p[j->i];
+        if (sep == ',') { j->i++; continue; }
+        if (sep == '}') { j->i++; break; }
+        j->err = -2;
+        j->errpos = j->i;
+        goto fail;
+    }
+    j->depth--;
+    return d;
+fail:
+    Py_DECREF(d);
+    j->depth--;
+    return NULL;
+}
+
+/* Store one declared field on the instance: the cached descriptor
+ * setter when the schema found one, PyObject_SetAttr otherwise. */
+static YEP_INLINE int tk_field_set(const sk_node* s, int fi, PyObject* obj, PyObject* val) {
+    if (s->fset_fn != NULL && s->fset_fn[fi] != NULL) {
+        return s->fset_fn[fi](s->fsets[fi], obj, val);
+    }
+    return PyObject_SetAttr(obj, s->fnames[fi], val);
+}
+
+static PyObject* tk_struct(jp* j, const sk_node* s) {
+    j->i++;
+    j->depth++;
+    PyObject* obj = s->alloc((PyTypeObject*)s->cls, 0);
+    if (obj == NULL) { j->depth--; j->err = -1; return NULL; }
+    tkctx* c = (tkctx*)j->tk;
+    int pushed = 0;
+    if (c != NULL && c->depth < YEP_TK_FRAMES) {
+        tkframe* f = &c->frames[c->depth++];
+        f->s = s;
+        f->is_list = 0;
+        f->field = -1;
+        f->index = 0;
+        pushed = 1;
+    }
+    unsigned char seen_stack[64];
+    unsigned char* seen = seen_stack;
+    if (s->nfields > 64) {
+        seen = (unsigned char*)calloc((size_t)s->nfields, 1);
+        if (seen == NULL) {
+            PyErr_NoMemory();
+            j->err = -1;
+            goto fail;
+        }
+    } else {
+        memset(seen_stack, 0, (size_t)(s->nfields > 0 ? s->nfields : 1));
+    }
+    if (j->i < j->len) {
+        char ch = j->p[j->i];
+        if (ch == '}') { j->i++; goto finish; }
+        if (jp_is_ws(ch)) {
+            jp_ws(j);
+            if (j->i < j->len && j->p[j->i] == '}') { j->i++; goto finish; }
+        }
+    }
+    for (;;) {
+        if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+        if (j->i >= j->len || j->p[j->i] != '"') { j->err = -2; j->errpos = j->i; goto fail; }
+        size_t kstart = j->i;
+        int fi;
+        size_t close = jp_str_scan(j->p, j->len, kstart);
+        if (close != (size_t)-1) {
+            const char* ks = j->p + kstart + 1;
+            size_t kl = close - kstart - 1;
+            j->i = close + 1;
+            fi = sk_field(s, ks, kl);
+        } else {
+            PyObject* kstr = jp_str(j, 0);
+            if (kstr == NULL) goto fail;
+            Py_ssize_t kn = 0;
+            PyObject* keep = NULL;
+            const char* kp = yep_str_utf8(kstr, &kn, &keep);
+            if (kp == NULL) {
+                Py_DECREF(kstr);
+                Py_XDECREF(keep);
+                j->err = -1;
+                goto fail;
+            }
+            fi = sk_field(s, kp, (size_t)kn);
+            Py_XDECREF(keep);
+            Py_DECREF(kstr);
+        }
+        if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+        if (j->i >= j->len || j->p[j->i] != ':') { j->err = -2; j->errpos = j->i; goto fail; }
+        j->i++;
+        if (fi >= 0) {
+            if (pushed) c->frames[c->depth - 1].field = fi;
+            PyObject* val = tk_value(j, s->ftypes[fi]);
+            if (val == NULL) goto fail;
+            if (tk_field_set(s, fi, obj, val) < 0) {
+                Py_DECREF(val);
+                j->err = -1;
+                goto fail;
+            }
+            Py_DECREF(val);
+            seen[fi] = 1;
+            if (pushed) c->frames[c->depth - 1].field = -1;
+        } else {
+            /* unknown field: the untyped contract ignores it */
+            PyObject* val = jp_value(j);
+            if (val == NULL) goto fail;
+            Py_DECREF(val);
+        }
+        if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+        if (j->i >= j->len) { j->err = -2; j->errpos = j->i; goto fail; }
+        char sep = j->p[j->i];
+        if (sep == ',') { j->i++; continue; }
+        if (sep == '}') { j->i++; break; }
+        j->err = -2;
+        j->errpos = j->i;
+        goto fail;
+    }
+finish:
+    for (int k = 0; k < s->nfields; k++) {
+        if (seen[k]) continue;
+        if (s->fdefaults[k] == NULL) {
+            char what[256];
+            snprintf(what, sizeof(what), "missing required field '%s'", s->fbytes[k]);
+            tk_raise(j, what, j->i);
+            goto fail;
+        }
+        if (tk_field_set(s, k, obj, s->fdefaults[k]) < 0) {
+            j->err = -1;
+            goto fail;
+        }
+    }
+    if (seen != seen_stack) free(seen);
+    if (pushed) c->depth--;
+    j->depth--;
+    return obj;
+fail:
+    if (seen != seen_stack) free(seen);
+    if (pushed) c->depth--;
+    Py_DECREF(obj);
+    j->depth--;
+    return NULL;
+}
+
+static PyObject* tk_value(jp* j, const sk_node* s) {
+    if (j->depth >= YEP_JP_MAX) { j->err = -2; j->errpos = j->i; return NULL; }
+    if (s->kind == SK_ANY) return jp_value(j);
+    if (j->i < j->len && jp_is_ws(j->p[j->i])) jp_ws(j);
+    if (j->i >= j->len) { j->err = -2; j->errpos = j->i; return NULL; }
+    size_t at = j->i;
+    char c = j->p[j->i];
+    if (c == 'n' && (s->kind == SK_NONE || s->nullable)) return jp_literal(j, 'n');
+    switch (s->kind) {
+    case SK_NONE:
+        return tk_mismatch(j, s, at);
+    case SK_BOOL:
+        if (c == 't' || c == 'f') return jp_literal(j, c);
+        return tk_mismatch(j, s, at);
+    case SK_INT: {
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            if (c == '-' && at + 1 < j->len && j->p[at + 1] == 'I') return tk_mismatch(j, s, at);
+            PyObject* v = jp_num(j);
+            if (v == NULL) return NULL;
+            if (PyLong_CheckExact(v)) return v;
+            Py_DECREF(v);
+            return tk_raise(j, "expected int, got float", at);
+        }
+        return tk_mismatch(j, s, at);
+    }
+    case SK_FLOAT: {
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            if (c == '-' && at + 1 < j->len && j->p[at + 1] == 'I') {
+                PyObject* v = jp_value_slow(j);
+                if (v == NULL) return NULL;
+                if (PyFloat_CheckExact(v)) return v;
+                Py_DECREF(v);
+                return tk_raise(j, "expected float, got int", at);
+            }
+            PyObject* v = jp_num(j);
+            if (v == NULL) return NULL;
+            if (PyFloat_CheckExact(v)) return v;
+            if (PyLong_CheckExact(v)) {
+                double d = PyLong_AsDouble(v);
+                if (d == -1.0 && PyErr_Occurred()) {
+                    PyErr_Clear();
+                    Py_DECREF(v);
+                    return tk_raise(j, "expected float, got an int beyond float range", at);
+                }
+                Py_DECREF(v);
+                return PyFloat_FromDouble(d);
+            }
+            Py_DECREF(v);
+            return tk_raise(j, "expected float, got number", at);
+        }
+        if (c == 'N' || c == 'I') {
+            PyObject* v = jp_value_slow(j);
+            if (v == NULL) return NULL;
+            if (PyFloat_CheckExact(v)) return v;
+            Py_DECREF(v);
+            return tk_raise(j, "expected float, got other", at);
+        }
+        return tk_mismatch(j, s, at);
+    }
+    case SK_STR:
+        if (c == '"') return jp_str(j, 0);
+        return tk_mismatch(j, s, at);
+    case SK_LIST:
+        if (c == '[') {
+            if (s->elem->kind == SK_ANY && !s->elem->nullable) return jp_array(j);
+            return tk_list(j, s);
+        }
+        return tk_mismatch(j, s, at);
+    case SK_DICT:
+        if (c == '{') {
+            if (s->elem->kind == SK_ANY && !s->elem->nullable) return jp_object(j);
+            return tk_dict(j, s);
+        }
+        return tk_mismatch(j, s, at);
+    case SK_STRUCT:
+        if (c == '{') return tk_struct(j, s);
+        return tk_mismatch(j, s, at);
+    case SK_ANY:
+        break;
+    }
+    return tk_mismatch(j, s, at);
+}
+
+static PyObject* yep_typed_decode_impl(PyObject* obj, PyObject* schema_obj) {
+    if (SchemaType == NULL || !Py_IS_TYPE(schema_obj, SchemaType)) {
+        PyErr_SetString(PyExc_TypeError, "decode() expects a compiled schema");
+        return NULL;
+    }
+    SchemaObject* so = (SchemaObject*)schema_obj;
+    const char* data = NULL;
+    Py_ssize_t dlen = 0;
+    PyObject* keepalive = NULL;
+    if (!yep_input_view(obj, &data, &dlen, &keepalive)) return NULL;
+    jp j;
+    j.scratch = NULL;
+    j.scratch_cap = 0;
+    j.depth = 0;
+    j.err = 0;
+    j.errpos = 0;
+    j.p = data;
+    j.len = (size_t)dlen;
+    j.i = 0;
+    tkctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    j.tk = &ctx;
+    PyObject* v = tk_value(&j, so->root);
+    if (v != NULL) {
+        jp_ws(&j);
+        if (j.i != (size_t)dlen) {
+            j.err = -2;
+            j.errpos = j.i;
+            Py_DECREF(v);
+            v = NULL;
+        }
+    }
+    if (v == NULL) {
+        if (j.err != -3) {
+            PyObject* exc = loads_error(&j, data, dlen);
+            if (exc == NULL) {
+                free(j.scratch);
+                Py_XDECREF(keepalive);
+                return NULL;
+            }
+            PyErr_SetObject(JSONDecodeError, exc);
+            Py_DECREF(exc);
+        }
+        free(j.scratch);
+        Py_XDECREF(keepalive);
+        return NULL;
+    }
+    free(j.scratch);
+    Py_XDECREF(keepalive);
+    return v;
+}
+
+static PyObject* py_compile_schema(PyObject* self, PyObject* desc) {
+    (void)self;
+    if (SchemaType == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "typed decode unavailable");
+        return NULL;
+    }
+    sk_node* root = sk_compile(desc);
+    if (root == NULL) return NULL;
+    SchemaObject* o = PyObject_GC_New(SchemaObject, SchemaType);
+    if (o == NULL) {
+        sk_free(root);
+        return NULL;
+    }
+    o->root = root;
+    PyObject_GC_Track(o);
+    return (PyObject*)o;
+}
+
+static PyObject* py_json_typed_decode(PyObject* self, PyObject* args) {
+    (void)self;
+    PyObject *obj, *schema;
+    if (!PyArg_ParseTuple(args, "OO", &obj, &schema)) return NULL;
+    return yep_typed_decode_impl(obj, schema);
+}
+
+/* The bound method behind Decoder.decode: a METH_O callable whose self
+ * IS the compiled schema (PyCFunction_NewEx), so the per-line NDJSON
+ * path pays no Python frame at all. */
+static PyObject* py_typed_decode_bound(PyObject* schema, PyObject* data) {
+    return yep_typed_decode_impl(data, schema);
+}
+
+static PyMethodDef typed_decode_bound_def = {
+    "decode", py_typed_decode_bound, METH_O, "Decode one JSON document into the compiled type."
+};
+
+static PyObject* py_typed_decoder(PyObject* self, PyObject* schema) {
+    (void)self;
+    if (SchemaType == NULL || !Py_IS_TYPE(schema, SchemaType)) {
+        PyErr_SetString(PyExc_TypeError, "typed_decoder() expects a compiled schema");
+        return NULL;
+    }
+    return PyCFunction_NewEx(&typed_decode_bound_def, schema, NULL);
 }
 
 /* ---- the wire encoder (native dumps; yeptris-py#249) ------------------
@@ -1444,7 +2450,7 @@ static PyObject* cb_str_from(cbdec* c, size_t n, int as_key) {
     int bad = 0;
     PyObject* s = NULL;
     if (yep_cache_mode == 0 && as_key && n <= YEP_KEY_MAX) {
-        s = yep_str_intern(yep_kc, YEP_KC - 1, sp, n, &bad);
+        s = yep_str_intern(yep_kc, sp, n, &bad);
     }
     if (bad) return NULL;
     if (s != NULL) return s;
@@ -2054,6 +3060,12 @@ static PyMethodDef methods[] = {
     {"cbor_dump", py_cbor_dump, METH_VARARGS,
      "Encode one Python value as CBOR (opts: canonical=1), or DECLINE."},
     {"cache_mode", py_cache_mode, METH_NOARGS, "1 when the token cache is on."},
+    {"compile_schema", py_compile_schema, METH_O,
+     "Compile a typed-decode schema descriptor into an immutable Schema."},
+    {"json_typed_decode", py_json_typed_decode, METH_VARARGS,
+     "(data, schema) -> value: typed JSON decode (Struct-shaped lane)."},
+    {"typed_decoder", py_typed_decoder, METH_O,
+     "A METH_O decode(data) callable bound to a compiled Schema (no Python frame)."},
     {NULL, NULL, 0, NULL},
 };
 
@@ -2067,8 +3079,20 @@ static PyMethodDef methods[] = {
 #define YEP_MULTI_PHASE 0
 #endif
 
-/* The exec slot (multi-phase init, PEP 489): the process-wide state
- * is written once, before the module is published to Python threads. */
+/* The module identity is a compile-time knob (#269): the abi3 build is
+ * yeptris._native, the per-version twin (ext/yeptris_native_fast.c) is
+ * yeptris._native_fast -- same source, same symbols, two alleles. */
+#ifndef YEP_NATIVE_MODULE
+#define YEP_NATIVE_MODULE _native
+#endif
+#define YEP_NATIVE_STR_(x) #x
+#define YEP_NATIVE_STR(x) YEP_NATIVE_STR_(x)
+#define YEP_NATIVE_CAT_(a, b) a##b
+#define YEP_NATIVE_CAT(a, b) YEP_NATIVE_CAT_(a, b)
+
+/* The exec step shared by both inits (multi-phase's exec slot and the
+ * single-phase PyModule_Create path): the process-wide state is written
+ * once, before the module is published to Python threads. */
 static int yep_exec(PyObject* m) {
     const char* cm = getenv("YEPTRIS_NATIVE_CACHE");
     if (yep_cache_mode == 0 && cm != NULL && strcmp(cm, "off") == 0) yep_cache_mode = 1;
@@ -2081,6 +3105,15 @@ static int yep_exec(PyObject* m) {
         if (jde == NULL) return -1;
         JSONDecodeError = jde;
     }
+    if (SchemaType == NULL) {
+        SchemaType = (PyTypeObject*)PyType_FromSpec(&schema_spec);
+        if (SchemaType == NULL) return -1;
+    }
+#ifndef Py_LIMITED_API
+    if (PyModule_AddIntConstant(m, "NONLIMITED", 1) < 0) return -1;
+#else
+    if (PyModule_AddIntConstant(m, "NONLIMITED", 0) < 0) return -1;
+#endif
     if (yep_decline == NULL) {
         PyObject* d = PyObject_CallObject((PyObject*)&PyBaseObject_Type, NULL);
         if (d == NULL) return -1;
@@ -2109,7 +3142,7 @@ static PyModuleDef_Slot yep_slots[] = {
 
 static struct PyModuleDef moduledef = {
     PyModuleDef_HEAD_INIT,
-    "yeptris._native",
+    "yeptris." YEP_NATIVE_STR(YEP_NATIVE_MODULE),
     "Fused RFC 8259 scanner/materializer over libyeptris kernels.",
     0,
     methods,
@@ -2117,7 +3150,7 @@ static struct PyModuleDef moduledef = {
     NULL, NULL, NULL,
 };
 
-PyMODINIT_FUNC PyInit__native(void) {
+PyMODINIT_FUNC YEP_NATIVE_CAT(PyInit_, YEP_NATIVE_MODULE)(void) {
     return PyModuleDef_Init(&moduledef);
 }
 
@@ -2131,14 +3164,14 @@ PyMODINIT_FUNC PyInit__native(void) {
  * process-wide caches across interpreters). */
 static struct PyModuleDef moduledef = {
     PyModuleDef_HEAD_INIT,
-    "yeptris._native",
+    "yeptris." YEP_NATIVE_STR(YEP_NATIVE_MODULE),
     "Fused RFC 8259 scanner/materializer over libyeptris kernels.",
     -1,
     methods,
     NULL, NULL, NULL, NULL,
 };
 
-PyMODINIT_FUNC PyInit__native(void) {
+PyMODINIT_FUNC YEP_NATIVE_CAT(PyInit_, YEP_NATIVE_MODULE)(void) {
     PyObject* m = PyModule_Create(&moduledef);
     if (m == NULL) return NULL;
     if (yep_exec(m) < 0) {

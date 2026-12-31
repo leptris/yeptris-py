@@ -8,6 +8,7 @@ dist/
 
 # the opt-in native extension (build_ext --inplace artifact)
 yeptris/_native.*.so
+yeptris/_native_fast.*.so
 
 # wheel-vendor build artifacts (TODO.restructure/42)
 yeptris/_platform/

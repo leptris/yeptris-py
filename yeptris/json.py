@@ -22,6 +22,7 @@ import json as _stdlib_json
 import re
 import struct
 import sys
+import typing as _typing
 from json import JSONDecodeError  # noqa: F401 — the surface's error type
 
 # _ffi FIRST: it eagerly loads the vendored libyeptris by absolute
@@ -29,10 +30,8 @@ from json import JSONDecodeError  # noqa: F401 — the surface's error type
 # import to the already-loaded module (no PATH/add_dll_directory need)
 from . import _ffi as F
 
-try:
-    from . import _native as _ext
-except ImportError:
-    _ext = None
+# the per-version twin (_native_fast) preferred, the abi3 baseline behind it
+_ext = F.load_native()
 
 from ._loader import (
     _V_ALIAS,
@@ -182,7 +181,17 @@ def engine() -> str:
     return "native" if _ext is not None else "strict-ffi"
 
 
-__all__ = ["loads", "dumps", "dump", "engine", "JSONDecodeError"]
+__all__ = [
+    "loads",
+    "dumps",
+    "dump",
+    "decode",
+    "Decoder",
+    "Struct",
+    "ValidationError",
+    "engine",
+    "JSONDecodeError",
+]
 
 # --- dumps: the wire-is-canonical economy (#234) --------------------------
 # This face has no C extension, and the only C-speed walker of a host
@@ -700,6 +709,356 @@ def dump(obj, fp, *, compact: bool = True) -> str:
     s = dumps(obj, compact=compact)
     fp.write(s)
     return s
+
+
+# --- typed decode: the Struct-shaped lane (#269) -------------------------
+#
+# msgspec-Struct-shaped typed decoding: a declared record decodes straight
+# into its slots. JSON keys match the declared field names in bytes (no
+# key str objects, no intermediate dicts, no hashing) and values convert
+# to the declared types on arrival (ext/yeptris_native.c's typed walk --
+# the same grammar as loads()). Without the extension a Python fallback
+# over loads() keeps the contract.
+
+
+class ValidationError(ValueError):
+    """A JSON value does not match the declared typed schema.
+
+    Carries ``.pos`` (byte offset of the offending value) and ``.doc``
+    (the input text). Distinct from the package-level YAML schema
+    ``yeptris.ValidationError``; this one belongs to ``yeptris.json``'s
+    typed decode lane.
+    """
+
+    def __init__(self, message, pos=None, doc=None):
+        super().__init__(message)
+        self.pos = pos
+        self.doc = doc
+
+
+_UNSET = object()
+
+
+def _class_hints(cls) -> dict:
+    """Resolved field annotations of a Struct class (get_type_hints merges
+    bases; a local-scope forward ref falls back to the raw annotations)."""
+    try:
+        return _typing.get_type_hints(cls)
+    except Exception:  # noqa: BLE001 -- unresolved forward refs
+        hints = {}
+        for base in reversed(cls.__mro__):
+            hints.update(getattr(base, "__annotations__", {}) or {})
+        return hints
+
+
+class _StructMeta(type):
+    def __new__(mcls, name, bases, ns):
+        ann = dict(ns.get("__annotations__", {}) or {})
+        inherited = []
+        defaults = {}
+        for base in reversed(bases):
+            for f in getattr(base, "__fields__", ()):
+                if f not in inherited:
+                    inherited.append(f)
+                if f in getattr(base, "__struct_defaults__", {}):
+                    defaults[f] = base.__struct_defaults__[f]
+        own = [f for f in ann if f not in inherited]
+        for f in inherited + own:
+            if f in ns:
+                defaults[f] = ns.pop(f)
+        slots = ns.get("__slots__")
+        if slots is None:
+            ns["__slots__"] = tuple(own)
+        elif isinstance(slots, (tuple, list)):
+            # explicit slots: the declared fields still ride the class's own slots
+            ns["__slots__"] = tuple(slots) + tuple(f for f in own if f not in slots)
+        cls = super().__new__(mcls, name, bases, ns)
+        cls.__fields__ = tuple(inherited + own)
+        cls.__struct_defaults__ = defaults
+        cls.__schema__ = None
+        return cls
+
+
+class Struct(metaclass=_StructMeta):
+    """Base class for declared typed records (:func:`decode`).
+
+    Fields are class annotations; instances store them in slots (no
+    per-instance ``__dict__``). A field with an assigned value is
+    optional and takes that default when absent from the JSON::
+
+        class User(Struct):
+            id: int
+            name: str
+            tags: list[str] = []
+
+    Decode with ``decode(data, type=User)`` or ``Decoder(User).decode(data)``.
+    """
+
+    __slots__ = ()
+    __fields__ = ()
+    __struct_defaults__ = {}
+    __schema__ = None
+
+    def __init__(self, *args, **kwargs):
+        fields = self.__fields__
+        if len(args) > len(fields):
+            raise TypeError(f"{type(self).__name__}() takes at most {len(fields)} arguments")
+        for f, v in zip(fields, args):
+            setattr(self, f, v)
+        for k, v in kwargs.items():
+            if k not in fields:
+                raise TypeError(f"{type(self).__name__}() got an unexpected field {k!r}")
+            setattr(self, k, v)
+        for f in fields:
+            try:
+                getattr(self, f)
+            except AttributeError:
+                if f in self.__struct_defaults__:
+                    setattr(self, f, self.__struct_defaults__[f])
+                else:
+                    raise TypeError(
+                        f"{type(self).__name__}() missing required field {f!r}"
+                    ) from None
+
+    def __repr__(self):
+        body = ", ".join(f"{f}={getattr(self, f, _UNSET)!r}" for f in self.__fields__)
+        return f"{type(self).__name__}({body})"
+
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return all(
+            getattr(self, f, _UNSET) == getattr(other, f, _UNSET) for f in self.__fields__
+        )
+
+    __hash__ = None
+
+
+# schema descriptor kinds -- the enum in ext/yeptris_native.c (sk_kind)
+_SK_ANY, _SK_NONE, _SK_BOOL, _SK_INT, _SK_FLOAT, _SK_STR, _SK_LIST, _SK_DICT, _SK_STRUCT = range(9)
+_SK_NULLABLE = 9
+
+_UNION_ORIGINS = (_typing.Union,)
+try:  # PEP 604 `X | None` (3.10+)
+    import types as _types
+
+    if hasattr(_types, "UnionType"):
+        _UNION_ORIGINS += (_types.UnionType,)
+except ImportError:  # pragma: no cover
+    pass
+
+
+def _schema_spec(tp, seen=None):
+    """The descriptor both schema compilers read: a nested tuple of
+    (kind, ...) mirroring sk_kind in the extension."""
+    if tp is _typing.Any or tp is object:
+        return (_SK_ANY,)
+    if tp is None or tp is type(None):
+        return (_SK_NONE,)
+    if tp is bool:
+        return (_SK_BOOL,)
+    if tp is int:
+        return (_SK_INT,)
+    if tp is float:
+        return (_SK_FLOAT,)
+    if tp is str:
+        return (_SK_STR,)
+    if isinstance(tp, type) and issubclass(tp, Struct):
+        if seen is None:
+            seen = set()
+        if tp in seen:
+            raise TypeError(f"recursive Struct type {tp.__name__!r} is not supported")
+        seen = seen | {tp}
+        return (_SK_STRUCT, tp, _struct_field_specs(tp, seen))
+    if tp is list:
+        return (_SK_LIST, (_SK_ANY,))
+    if tp is dict:
+        return (_SK_DICT, (_SK_ANY,))
+    origin = _typing.get_origin(tp)
+    if origin is list:
+        args = _typing.get_args(tp)
+        return (_SK_LIST, _schema_spec(args[0] if args else _typing.Any, seen))
+    if origin is dict:
+        args = _typing.get_args(tp)
+        if not args:
+            return (_SK_DICT, (_SK_ANY,))
+        if args[0] is not str:
+            raise TypeError(f"typed dict keys must be str, got {args[0]!r}")
+        val = args[1] if len(args) > 1 else _typing.Any
+        return (_SK_DICT, _schema_spec(val, seen))
+    if origin in _UNION_ORIGINS:
+        args = _typing.get_args(tp)
+        rest = [a for a in args if a is not type(None)]
+        if len(rest) != 1 or len(rest) == len(args):
+            raise TypeError(f"unsupported union {tp!r} (only T | None is typed)")
+        return (_SK_NULLABLE, _schema_spec(rest[0], seen))
+    raise TypeError(f"unsupported field type {tp!r}")
+
+
+def _struct_field_specs(cls, seen):
+    hints = _class_hints(cls)
+    out = []
+    for f in cls.__fields__:
+        tp = hints.get(f, _typing.Any)
+        if isinstance(tp, str):
+            raise TypeError(f"unresolved annotation {tp!r} for {cls.__name__}.{f}")
+        spec = _schema_spec(tp, seen)
+        if f in cls.__struct_defaults__:
+            out.append((f, spec, cls.__struct_defaults__[f]))
+        else:
+            out.append((f, spec))
+    return tuple(out)
+
+
+# (spec, native schema) per declared type; Struct classes cache on the
+# class (__schema__) so repeated decode() calls skip the compile.
+_SCHEMA_CACHE: dict = {}
+
+
+def _schema_for(tp):
+    if isinstance(tp, type) and issubclass(tp, Struct):
+        cached = tp.__schema__
+        if cached is not None:
+            return cached
+        spec = _schema_spec(tp)
+        entry = (spec, _build_schema(spec))
+        tp.__schema__ = entry
+        return entry
+    try:
+        return _SCHEMA_CACHE[tp]
+    except KeyError:
+        pass
+    except TypeError:  # unhashable type expression: compile without caching
+        spec = _schema_spec(tp)
+        return (spec, _build_schema(spec))
+    spec = _schema_spec(tp)
+    entry = (spec, _build_schema(spec))
+    if len(_SCHEMA_CACHE) > 512:
+        _SCHEMA_CACHE.clear()
+    _SCHEMA_CACHE[tp] = entry
+    return entry
+
+
+def _build_schema(spec):
+    fn = getattr(_ext, "compile_schema", None) if _ext is not None else None
+    return fn(spec) if fn is not None else None
+
+
+_PY_NAMES = {
+    int: "int",
+    float: "float",
+    str: "str",
+    bool: "bool",
+    list: "list",
+    dict: "dict",
+    type(None): "null",
+}
+
+
+def _pyname(value) -> str:
+    return _PY_NAMES.get(type(value), type(value).__name__)
+
+
+def _decode_py(value, spec, path="$"):
+    """The no-extension fallback: coerce a loads() tree against a spec."""
+    kind = spec[0]
+    if kind == _SK_ANY:
+        return value
+    if kind == _SK_NULLABLE:
+        return None if value is None else _decode_py(value, spec[1], path)
+    if kind == _SK_NONE:
+        if value is not None:
+            raise ValidationError(f"expected null, got {_pyname(value)} - at {path}", 0)
+        return None
+    if kind == _SK_BOOL:
+        if type(value) is not bool:
+            raise ValidationError(f"expected bool, got {_pyname(value)} - at {path}", 0)
+        return value
+    if kind == _SK_INT:
+        if type(value) is not int:
+            raise ValidationError(f"expected int, got {_pyname(value)} - at {path}", 0)
+        return value
+    if kind == _SK_FLOAT:
+        if type(value) is float:
+            return value
+        if type(value) is int:
+            try:
+                return float(value)
+            except OverflowError:
+                raise ValidationError(
+                    f"expected float, got an int beyond float range - at {path}", 0
+                ) from None
+        raise ValidationError(f"expected float, got {_pyname(value)} - at {path}", 0)
+    if kind == _SK_STR:
+        if type(value) is not str:
+            raise ValidationError(f"expected str, got {_pyname(value)} - at {path}", 0)
+        return value
+    if kind == _SK_LIST:
+        if type(value) is not list:
+            raise ValidationError(f"expected list, got {_pyname(value)} - at {path}", 0)
+        return [_decode_py(v, spec[1], f"{path}[{i}]") for i, v in enumerate(value)]
+    if kind == _SK_DICT:
+        if type(value) is not dict:
+            raise ValidationError(f"expected dict, got {_pyname(value)} - at {path}", 0)
+        return {k: _decode_py(v, spec[1], f"{path}.{k}") for k, v in value.items()}
+    if kind == _SK_STRUCT:
+        cls, fields = spec[1], spec[2]
+        if type(value) is not dict:
+            raise ValidationError(f"expected object, got {_pyname(value)} - at {path}", 0)
+        obj = cls.__new__(cls)
+        for fname, fspec, *default in fields:
+            if fname in value:
+                val = _decode_py(value[fname], fspec, f"{path}.{fname}")
+            elif default:
+                val = default[0]
+            else:
+                raise ValidationError(f"missing required field {fname!r} - at {path}", 0)
+            setattr(obj, fname, val)
+        return obj
+    raise TypeError(f"bad schema node {spec!r}")
+
+
+def decode(data, type=_typing.Any):  # noqa: A002 -- msgspec's keyword name
+    """Decode JSON into a declared type (Struct-shaped typed decode, #269).
+
+    ``type`` is a :class:`Struct` subclass, ``list[T]``, ``dict[str, T]``,
+    ``int``/``float``/``str``/``bool``/``None``, ``Optional[T]`` or
+    :data:`typing.Any` (the untyped :func:`loads`). Unknown object fields
+    are ignored; a value that does not match the declared type raises
+    :class:`ValidationError`; malformed JSON raises ``json.JSONDecodeError``.
+    """
+    if type is _typing.Any:
+        return loads(data)
+    spec, native = _schema_for(type)
+    if native is not None and _ext is not None:
+        return _ext.json_typed_decode(data, native)
+    return _decode_py(loads(data), spec)
+
+
+class Decoder:
+    """A reusable typed decoder: the schema compiles once.
+
+    ``Decoder(User).decode(data)`` serves the NDJSON / large-payload lane
+    (``decode(data, type=User)`` re-reads the cached schema per call).
+    With the extension built, ``decode`` IS a C METH_O callable bound to
+    the compiled schema -- no Python frame per document.
+    """
+
+    __slots__ = ("type", "_spec", "_native", "decode")
+
+    def __init__(self, type=_typing.Any):  # noqa: A002
+        self.type = type
+        if type is _typing.Any:
+            self._spec, self._native = (_SK_ANY,), None
+            self.decode = loads
+            return
+        self._spec, self._native = _schema_for(type)
+        bound = getattr(_ext, "typed_decoder", None) if _ext is not None else None
+        if self._native is not None and bound is not None:
+            self.decode = bound(self._native)
+        else:
+            spec = self._spec
+            self.decode = lambda data, _s=spec: _decode_py(loads(data), _s)  # noqa: E731
 
 
 # The bound C entries (#249): when the extension carries them, the

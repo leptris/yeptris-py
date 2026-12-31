@@ -762,6 +762,22 @@ def drain(yaml: bytes, schema: int):
         _lib.yeptris_recorder_free(rec)
 
 
+def load_native():
+    """The native JSON/CBOR materializer (#249/#269): the per-version
+    (non-limited) build when one sits beside the abi3 baseline, the abi3
+    build otherwise, None in the pure tree."""
+    try:
+        from . import _native_fast
+        return _native_fast
+    except ImportError:
+        pass
+    try:
+        from . import _native
+        return _native
+    except ImportError:
+        return None
+
+
 def drain_columns(yaml: bytes, schema: int):
     """The value stream as parallel typed columns, one read each.
 
