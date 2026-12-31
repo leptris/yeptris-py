@@ -8,6 +8,19 @@ Without them the package builds PURE — the no-C-extension contract is
 the default install, the extension is the opt-in performance path
 (feature-detected at import, ctypes fallback behind it).
 
+TWO ALLELES (#269): the extension source compiles twice.
+  * abi3 (yeptris._native): Py_LIMITED_API 0x03090000 — one wheel per
+    platform serves CPython 3.9+, tagged via the bdist_wheel
+    py_limited_api option so pip/build frontends produce the abi3 tag.
+  * versioned (yeptris._native_fast): the SAME source with the full
+    CPython API, compiled per interpreter version — cpXY-cpXY wheels.
+    The package imports it first when present (yeptris._ffi.load_native).
+Which ones a build produces is the runtime SSOT's [python].abi policy
+(leptris-runtime.toml): "abi3" builds the limited baseline (release
+wheels) and, in a non-vendor dev build, also the versioned twin so CI
+and local trees exercise both; "versioned" builds the twin only.
+YEPTRIS_ABI3=1 / YEPTRIS_VERSIONED=1 narrow a build by hand.
+
 WHEEL VENDORING (YEPTRIS_VENDOR=1, what the platform wheels set):
 the extension is built against Py_LIMITED_API 0x03090000 (abi3 — one
 wheel per platform serves CPython 3.9+, tagged via the bdist_wheel
@@ -21,10 +34,12 @@ proves the final artifact loads either way.
 
 FREE-THREADED BUILDS (PEP 703, yeptris-py#268): the stable ABI has no
 free-threaded support, so when the building interpreter reports
-Py_GIL_DISABLED the extension drops Py_LIMITED_API/py_limited_api and
-compiles against the interpreter's full C API — bdist_wheel then tags
-the wheel cp314t-cp314t-<platform> (a separate artifact, alongside the
-cp39-abi3 wheel). The GIL builds keep abi3 unchanged.
+Py_GIL_DISABLED the abi3 allele cannot load: the build produces ONLY the
+versioned yeptris._native_fast allele (the source compiles its
+multi-phase init with Py_MOD_GIL_NOT_USED outside Py_LIMITED_API) —
+bdist_wheel then tags the wheel cp314t-cp314t-<platform> (a separate
+artifact, alongside the cp39-abi3 wheel). The GIL builds keep abi3
+unchanged (and in dev builds also the versioned twin, see above).
 """
 
 import os
@@ -160,6 +175,41 @@ def _build_vendored():
     return dest
 
 
+def _runtime_abi() -> str:
+    """The runtime SSOT's [python].abi policy ("abi3" when unreadable)."""
+    try:
+        text = (Path(__file__).resolve().parent / "leptris-runtime.toml").read_text()
+    except OSError:
+        return "abi3"
+    m = re.search(r'^abi\s*=\s*"([^"]+)"', text, re.M)
+    return m.group(1) if m else "abi3"
+
+
+def _build_plan(vendor: bool):
+    """Which extension alleles this build produces (#269).
+
+    Free-threaded interpreters (Py_GIL_DISABLED, PEP 703) cannot load the
+    abi3 allele at all — the stable ABI has no free-threaded support — so
+    only the versioned twin is built there (multi-phase init with
+    Py_MOD_GIL_NOT_USED; bdist_wheel tags cpXYt-cpXYt).
+
+    GIL builds: vendor (release wheels) follows the SSOT abi policy —
+    "abi3" is the limited-API baseline only, "versioned" the per-version
+    twin only (a cpXY-cpXY wheel).  Dev builds under the abi3 policy also
+    build the per-version twin, so CI and local trees exercise both
+    lanes; YEPTRIS_ABI3=1 / YEPTRIS_VERSIONED=1 override.
+    """
+    if _free_threaded():
+        return ("versioned",)
+    if os.environ.get("YEPTRIS_ABI3", "") == "1":
+        return ("abi3",)
+    if os.environ.get("YEPTRIS_VERSIONED", "") == "1":
+        return ("versioned",)
+    if _runtime_abi() == "versioned":
+        return ("versioned",)
+    return ("abi3",) if vendor else ("abi3", "versioned")
+
+
 def _native_ext(vendor: bool):
     src_root = next((r for r in _src_roots() if (r / "include").is_dir()), None)
     lib_file = _lib_file()
@@ -243,27 +293,44 @@ def _native_ext(vendor: bool):
     else:
         link_dirs = [lib_dir]
 
-    free_threaded = _free_threaded()
-    ext_kwargs = {}
-    if not free_threaded:
-        # abi3 (stable ABI 3.9+): the GIL-build wheel
-        ext_kwargs["define_macros"] = [("Py_LIMITED_API", "0x03090000")]
-        ext_kwargs["py_limited_api"] = True
-    return Extension(
-        "yeptris._native",
-        ["ext/yeptris_native.c"],
-        include_dirs=include_dirs,
-        library_dirs=link_dirs,
-        libraries=[lib_name],
-        extra_compile_args=["-O3"],
-        **ext_kwargs,
-        **link,
-    )
+    # ONE link configuration; the source compiles once per allele. The
+    # versioned twin is a wrapper TU (#include the same source) so the
+    # two extensions never share an object file in build/temp. Free-
+    # threaded builds land here with plan == ("versioned",): no abi3
+    # define, so the source compiles the multi-phase Py_mod_gil path.
+    plan = _build_plan(vendor)
+    exts = []
+    for mode in plan:
+        if mode == "abi3":
+            exts.append(Extension(
+                "yeptris._native",
+                ["ext/yeptris_native.c"],
+                include_dirs=include_dirs,
+                library_dirs=link_dirs,
+                libraries=[lib_name],
+                extra_compile_args=["-O3"],
+                define_macros=[("Py_LIMITED_API", "0x03090000")],
+                py_limited_api=True,
+                **link,
+            ))
+        else:
+            exts.append(Extension(
+                "yeptris._native_fast",
+                ["ext/yeptris_native_fast.c"],
+                # the wrapper #includes the shared source: rebuild when it changes
+                depends=["ext/yeptris_native.c"],
+                include_dirs=include_dirs,
+                library_dirs=link_dirs,
+                libraries=[lib_name],
+                extra_compile_args=["-O3"],
+                **link,
+            ))
+    return exts
 
 
 _vendor = os.environ.get("YEPTRIS_VENDOR", "") == "1"
-ext = _native_ext(_vendor)
-if os.environ.get("YEPTRIS_NATIVE_BUILD", "") == "1" and ext is None:
+exts = _native_ext(_vendor)
+if os.environ.get("YEPTRIS_NATIVE_BUILD", "") == "1" and not exts:
     sys.exit("YEPTRIS_NATIVE_BUILD=1 but libyeptris was not found "
              "(set YEPTRIS_LIB_PATH and YEPTRIS_SRC)")
 
@@ -289,13 +356,19 @@ def _limited_api() -> str:
     return "cp39"
 
 
+# the abi3 wheel tag belongs to a build that carries the limited-API
+# baseline; a versioned-only build (the SSOT's abi = "versioned" policy)
+# tags per interpreter (cpXY-cpXY) instead
+_wheel_options = {"bdist_wheel": {"py_limited_api": _limited_api()}} if "abi3" in _build_plan(_vendor) else {}
+
 setup(
     packages=_packages,
-    ext_modules=[ext] if ext is not None else [],
+    ext_modules=exts if exts is not None else [],
     # the vendored C library rides the wheel on platforms auditwheel
     # does not repair (Windows: nothing else pulls the DLL in — the
     # ctypes ladder globs these paths)
     package_data={"yeptris._platform": ["*/*", "*"]},
-    # free-threaded builds are versioned (cp314t-cp314t): no abi3 option
-    options={} if _free_threaded() else {"bdist_wheel": {"py_limited_api": _limited_api()}},
+    # free-threaded builds are versioned (cp314t-cp314t): no abi3 option;
+    # a versioned-only abi policy tags cpXY-cpXY the same way
+    options=_wheel_options,
 )

@@ -48,10 +48,7 @@ from .json import wire_encode as _wire_json
 # the native codec (yeptris._native.cbor_load / cbor_dump, #249): the
 # direct CBOR->Python / Python->CBOR walk; DECLINE hands anything outside
 # its subset to the routes below
-try:
-    from . import _native as _ext
-except ImportError:
-    _ext = None
+_ext = F.load_native()
 if _ext is not None and (getattr(_ext, "cbor_load", None) is None or
                          getattr(_ext, "cbor_dump", None) is None):
     _ext = None
