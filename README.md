@@ -207,6 +207,51 @@ gate: UTF-16/32 input raises `ReaderError` exactly as `load_all` does
 engine's `line:col`; the recorder is freed on every exit path
 (generator close and `CancelledError` included).
 
+## TOML and JMESPath faces
+
+Two engine faces (libyeptris >= 0.6.126; each feature-detected —
+`yeptris.toml.available()` / `yeptris.jmespath.available()` gate on the
+loaded engine carrying the symbols):
+
+```python
+# needs libyeptris >= 0.6.126 (the faces feature-detect: <mod>.available())
+from yeptris import toml
+
+doc = toml.load('title = "yeptris"\ncount = 42\nratio = 1.5\n'
+                'when = 1979-05-27T07:32:00Z\n[server]\nports = [8080, 8443]\n')
+doc["count"], doc["when"]      # (42, '1979-05-27T07:32:00Z') — date/times stay strings
+doc["server"]["ports"]         # [8080, 8443]
+try:
+    toml.load("a = +01\n")
+except toml.TomlDecodeError as e:   # a ValueError; .line / .col / .status
+    assert e.line == 1 and e.col == 5
+```
+
+```python
+# needs libyeptris >= 0.6.126 (the faces feature-detect: <mod>.available())
+from yeptris import jmespath
+
+data = '{"users": [{"name": "alice"}, {"name": "bob"}]}'
+jmespath.search("users[*].name", data)            # ['alice', 'bob'] — JSON text (tape route)
+jmespath.search("users[?name == 'bob'].name", data)   # ['bob']
+jmespath.search("a", {"a": [1, 2]})               # [1, 2] — Python objects via the JSON dump route
+# errors: jmespath.JMESPathSyntaxError / JMESPathUnknownFunctionError /
+# JMESPathInvalidArityError / JMESPathInvalidTypeError /
+# JMESPathInvalidValueError — JMESPathError subclasses with .status/.line/.col
+```
+
+The TOML parse face (`toml.h`): `TOML.load(source)` (also
+`loads(source)`) parses str, bytes or a file-like into dict / list /
+str / int / float / bool; the four TOML date/time kinds are not
+coerced — they stay the verbatim literal strings (the engine DOM tags
+them `toml:offset-datetime`, `toml:local-datetime`, `toml:local-date`,
+`toml:local-time`), and malformed input raises `TomlDecodeError` (a
+`ValueError` and a `YeptrisError`) with `.line` / `.col` / `.status`.
+The JMESPath query face (`jmespath.h`): string data is strict JSON
+first (the engine's lazy-tape route), YAML otherwise (YAML 1.2 core
+typing, the first document of the stream); any other Python object
+rides `yeptris.json.dumps`.
+
 ## Design
 
 One parse, one bulk drain: the record array and string arena are

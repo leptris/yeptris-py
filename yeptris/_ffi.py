@@ -47,6 +47,12 @@ ERROR_ARG = 6
 ERROR_UNSUPPORTED = 7
 ERROR_INTERNAL = 8
 ERROR_SCHEMA = 9  # validation: the report carries diagnostics (#882)
+# the JMESPath query face's five classes (error.h; appended statuses)
+ERROR_JMESPATH_SYNTAX = 12
+ERROR_JMESPATH_UNKNOWN_FUNCTION = 13
+ERROR_JMESPATH_ARITY = 14
+ERROR_JMESPATH_TYPE = 15
+ERROR_JMESPATH_VALUE = 16
 
 # YeptrisSchema (resolve.h)
 SCHEMA_12_CORE = 0
@@ -571,6 +577,92 @@ try:
     _lib.yeptris_iterparse_status.restype = ctypes.c_int
     _lib.yeptris_iterparse_free.argtypes = [_p]
     EVENTS_AVAILABLE = True
+except AttributeError:
+    pass
+
+# The TOML 1.0.0 parse face (toml.h, engine #1950) and the DOM walk its
+# materializer rides (dom.h / resolve.h): engine 0.6.126+ (the default
+# YEPTRIS_WITH_TOML build); absent on older vendored libraries —
+# yeptris.toml feature-detects (the CBOR/validate/plan pattern).
+NODE_SCALAR = 0  # YeptrisNodeKind (dom.h)
+NODE_SEQUENCE = 1
+NODE_MAPPING = 2
+NODE_ALIAS = 3
+
+TOML_AVAILABLE = False
+try:
+    _lib.yeptris_toml_parse.argtypes = [ctypes.c_char_p, _sz,
+                                        ctypes.c_uint32,
+                                        ctypes.POINTER(ctypes.c_int)]
+    _lib.yeptris_toml_parse.restype = _p
+    _lib.yeptris_document_root.argtypes = [_p, _sz]
+    _lib.yeptris_document_root.restype = _p
+    _lib.yeptris_node_kind.argtypes = [_p]
+    _lib.yeptris_node_kind.restype = ctypes.c_int
+    _lib.yeptris_node_tag_id.argtypes = [_p]
+    _lib.yeptris_node_tag_id.restype = ctypes.c_int
+    _lib.yeptris_node_value.argtypes = [_p, ctypes.POINTER(_sz)]
+    _lib.yeptris_node_value.restype = _u8p
+    _lib.yeptris_node_children.argtypes = [_p, ctypes.POINTER(_p), _sz]
+    _lib.yeptris_node_children.restype = _sz
+    TOML_AVAILABLE = True
+except AttributeError:
+    pass
+
+# The JMESPath query face (jmespath.h, engine #1945): engine 0.6.126+;
+# absent on older vendored libraries — yeptris.jmespath feature-detects.
+JMES_NULL = 0  # YeptrisJmesKind (jmespath.h)
+JMES_BOOL = 1
+JMES_NUMBER = 2
+JMES_STRING = 3
+JMES_ARRAY = 4
+JMES_OBJECT = 5
+JMES_NONE = 0xFFFFFFFF  # YEPTRIS_JMES_NONE
+
+
+class _JmesValue(ctypes.Structure):
+    """YeptrisJmesValue (jmespath.h): one ctypes field per C field in
+    declaration order — ctypes computes the platform's layout (48 bytes
+    on LP64: the four kind bytes, then i64/f64/str/str_len/count; the
+    32-bit wheels lay out from the same declaration, never a
+    hard-coded offset)."""
+    _fields_ = [("kind", ctypes.c_uint8), ("b", ctypes.c_uint8),
+                ("is_int", ctypes.c_uint8), ("reserved", ctypes.c_uint8),
+                ("i64", ctypes.c_int64), ("f64", ctypes.c_double),
+                ("str", ctypes.c_void_p), ("str_len", ctypes.c_size_t),
+                ("count", ctypes.c_size_t)]
+
+
+JMESPATH_AVAILABLE = False
+try:
+    _lib.yeptris_jmespath_compile.argtypes = [
+        ctypes.c_char_p, _sz, ctypes.POINTER(ctypes.c_int)]
+    _lib.yeptris_jmespath_compile.restype = _p
+    _lib.yeptris_jmespath_free.argtypes = [_p]
+    _lib.yeptris_jmespath_free.restype = None
+    _lib.yeptris_document_jmespath_eval.argtypes = [
+        _p, _p, ctypes.POINTER(_p)]
+    _lib.yeptris_document_jmespath_eval.restype = ctypes.c_int
+    # the text route's empty-stream check (dom.h); declared here too so
+    # the JMESPath face never depends on the TOML block's try
+    _lib.yeptris_document_root.argtypes = [_p, _sz]
+    _lib.yeptris_document_root.restype = _p
+    _lib.yeptris_jmes_result_free.argtypes = [_p]
+    _lib.yeptris_jmes_result_free.restype = None
+    _lib.yeptris_jmes_result_root.argtypes = [_p]
+    _lib.yeptris_jmes_result_root.restype = ctypes.c_uint32
+    _lib.yeptris_jmes_value.argtypes = [
+        _p, ctypes.c_uint32, ctypes.POINTER(_JmesValue)]
+    _lib.yeptris_jmes_value.restype = ctypes.c_int
+    _lib.yeptris_jmes_array_at.argtypes = [_p, ctypes.c_uint32, _sz]
+    _lib.yeptris_jmes_array_at.restype = ctypes.c_uint32
+    _lib.yeptris_jmes_object_at.argtypes = [
+        _p, ctypes.c_uint32, _sz, ctypes.POINTER(_u8p),
+        ctypes.POINTER(_sz), ctypes.POINTER(ctypes.c_uint32)]
+    _lib.yeptris_jmes_object_at.restype = ctypes.c_int
+    _lib.yeptris_jmes_result_json.argtypes = [_p, ctypes.POINTER(_sz)]
+    _lib.yeptris_jmes_result_json.restype = ctypes.c_void_p
+    JMESPATH_AVAILABLE = True
 except AttributeError:
     pass
 
