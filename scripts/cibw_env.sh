@@ -23,6 +23,13 @@ case "${CELL_OS:-}" in
   Windows)
     echo "CIBW_BEFORE_ALL_WINDOWS=bash scripts/ci_engine_build.sh"
     echo "CIBW_ENVIRONMENT=YEPTRIS_VENDOR=1 PKG_TAG=${PKG_TAG} ENGINE_WIN_ARCH=${CELL_ARCH:-AMD64}"
+    # delvewheel repair resolves the pyd's yeptris.dll import; the DLL is
+    # vendored into yeptris/_platform/v<engine version>/ (setup.py), so
+    # point the repair at that directory (without it: "Unable to find
+    # library: yeptris.dll").
+    if [ -n "${ENGINE_VERSION:-}" ]; then
+      echo "CIBW_REPAIR_WHEEL_COMMAND_WINDOWS=delvewheel repair --add-path {project}/yeptris/_platform/v${ENGINE_VERSION} -w {dest_dir} {wheel}"
+    fi
     ;;
   macOS)
     echo "CIBW_BEFORE_ALL_MACOS=sh scripts/ci_engine_build.sh"
