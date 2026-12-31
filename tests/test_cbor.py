@@ -359,7 +359,14 @@ class TestTypedKeyGate:
     def test_a_text_key_named_like_a_word_rides_the_wire_route(self, monkeypatch):
         # legitimate CBOR: the key IS the text "true"/"false"/"null" --
         # the STRICT profile admits it, and json.loads answers the text key
-        # (the render scans used to send every one of them to the walk)
+        # (the render scans used to send every one of them to the walk).
+        # The native codec (#249) answers these directly (a text key is
+        # never the bool/null word); the ctypes wire route -- the path
+        # without the extension -- still answers through json.loads.
+        for word in (b"true", b"false", b"null"):
+            raw = self._text_map(word)
+            assert cbor.load(raw) == {word.decode(): 1}
+            assert cbor.load(raw, strict=True) == {word.decode(): 1}
         calls = []
         real = cbor._json.loads
 
@@ -367,6 +374,7 @@ class TestTypedKeyGate:
             calls.append(raw)
             return real(raw, *a, **kw)
 
+        monkeypatch.setattr(cbor, "_ext", None)
         monkeypatch.setattr(cbor._json, "loads", counting)
         for word in (b"true", b"false", b"null"):
             raw = self._text_map(word)
@@ -405,3 +413,74 @@ class TestTypedKeyGate:
             cbor.load_all(b"\xa1\xf6\x01\xa1\xf5\x02", strict=True)
         assert cbor.load_all(self._text_map(b"null") + self._text_map(b"true")) == [
             {"null": 1}, {"true": 1}]
+
+
+class TestNativeCodec:
+    """The native codec (#249): yeptris._native.cbor_load / cbor_dump
+    answer the wire route's subset directly; DECLINE hands everything
+    else to the ctypes routes unchanged, and the extension-free path
+    stands alone."""
+
+    @staticmethod
+    def _ext():
+        ext = getattr(cbor, "_ext", None)
+        if ext is None:
+            pytest.skip("the native CBOR codec is not built")
+        return ext
+
+    def test_native_answers_the_canonical_documents(self):
+        ext = self._ext()
+        for value in VALUES:
+            enc = cbor.dump(value)
+            assert ext.cbor_dump(value, True) == enc
+            got = ext.cbor_load(enc)
+            if got is not ext.DECLINE:
+                assert got == value  # canonical dumps reorder keys; the tree is equal
+
+    def test_native_declines_what_the_routes_own(self):
+        ext = self._ext()
+        assert ext.cbor_load(b"") is ext.DECLINE
+        assert ext.cbor_load(b"\xa1\xf5\x01") is ext.DECLINE      # bool key: the walk types it
+        assert ext.cbor_load(b"\x18\x05") is ext.DECLINE           # non-minimal length
+        assert ext.cbor_load(b"\xf9\x7c\x00") is ext.DECLINE      # non-finite float
+        assert ext.cbor_load(b"\x43\x01\x02\x03") is ext.DECLINE  # byte string
+        assert ext.cbor_load(b"\xc0\x61\x61") is ext.DECLINE      # tag
+        assert ext.cbor_load(b"\x01\x02") is ext.DECLINE           # trailing bytes
+        assert ext.cbor_dump({1: "x"}, True) is ext.DECLINE       # typed key
+        assert ext.cbor_dump(float("nan"), True) is ext.DECLINE
+        assert ext.cbor_dump(object(), True) is ext.DECLINE
+        assert ext.cbor_dump({"a": b"xy"}, True) is ext.DECLINE
+
+    def test_the_codec_without_the_extension(self, monkeypatch):
+        monkeypatch.setattr(cbor, "_ext", None)
+        for value in VALUES:
+            assert cbor.load(cbor.dump(value)) == value
+
+    def test_native_declines_match_the_routes(self, monkeypatch):
+        """A declined item rides the ctypes route to the same answer."""
+        ext = self._ext()
+        cases = [b"\xa1\xf5\x01", b"\xf7", b"\x18\x05", b"\xf9\x7c\x00",
+                 b"\x43\x01\x02\x03", b"\x7f\x61\x61\x61\x62\xff"]
+        for raw in cases:
+            native = ext.cbor_load(raw)
+            assert native is ext.DECLINE, raw
+            assert repr(cbor.load(raw)) == repr(cbor.load(raw, strict=False))
+        # the route's answer for the declined bool-key map
+        assert cbor.load(b"\xa1\xf5\x01") == {True: 1}
+        assert cbor.load(b"\xf7") == "undefined"
+
+    def test_int64_boundaries_follow_the_ledgers(self):
+        # uint64 past int64 loads as the double; nint stays exact
+        # through -2^63-1 and turns double beyond
+        assert repr(cbor.load(bytes.fromhex("1b8000000000000000"))) == "9.223372036854776e+18"
+        assert repr(cbor.load(bytes.fromhex("1bffffffffffffffff"))) == "1.8446744073709552e+19"
+        assert repr(cbor.load(bytes.fromhex("3b7fffffffffffffff"))) == "-9223372036854775808"
+        assert repr(cbor.load(bytes.fromhex("3b8000000000000000"))) == "-9223372036854775809"
+        assert repr(cbor.load(bytes.fromhex("3bffffffffffffffff"))) == "-1.8446744073709552e+19"
+
+    def test_duplicate_map_keys_keep_the_last_value(self):
+        assert cbor.load(bytes.fromhex("a2616101616102")) == {"a": 2}
+
+    def test_typed_keys_and_exotic_trees_keep_the_walk(self):
+        for tree in ({True: 1}, {None: 1}, {1: 2}, {-7: [1]}, {2**31: [1]}):
+            assert cbor.load(cbor.dump(tree)) == tree

@@ -1,8 +1,11 @@
 # frozen from the TODO.cbor/04 surface: the Python face of the CBOR
-# (RFC 8949) codec. Both directions carry a wire route alongside the
-# document walk (yeptris#1770: the per-value FFI walk priced the face
-# 13.5x behind cbor2 on parse / 7.8x on write, while the engine calls
-# measured 2.5-3ms of the 18/23ms totals — the walk dominated):
+# (RFC 8949) codec. Both directions ride the native codec when the
+# extension carries it (yeptris._native.cbor_load / cbor_dump, #249:
+# the direct CBOR<->Python walk), and the wire route or the document
+# walk behind it for everything the native subset declines (yeptris#1770:
+# the per-value FFI walk priced the face 13.5x behind cbor2 on parse /
+# 7.8x on write, while the engine calls measured 2.5-3ms of the 18/23ms
+# totals — the walk dominated):
 #
 #   load: ONE engine decode (the STRICT profile doubles as the typed-
 #   key gate: a map with non-text keys can never take the route) + ONE
@@ -41,6 +44,18 @@ import json as _json
 from . import _dumper
 from . import _ffi as F
 from .json import wire_encode as _wire_json
+
+# the native codec (yeptris._native.cbor_load / cbor_dump, #249): the
+# direct CBOR->Python / Python->CBOR walk; DECLINE hands anything outside
+# its subset to the routes below
+try:
+    from . import _native as _ext
+except ImportError:
+    _ext = None
+if _ext is not None and (getattr(_ext, "cbor_load", None) is None or
+                         getattr(_ext, "cbor_dump", None) is None):
+    _ext = None
+_DECLINE = _ext.DECLINE if _ext is not None else None
 
 STRICT = 1  # decode: reject non-minimal length arguments
 CANONICAL = 2  # encode: RFC 8949 s4.2.1 core deterministic profile
@@ -192,6 +207,14 @@ def load(data, strict: bool = False):
     """Decode ONE CBOR data item into Python (the JSON data model)."""
     _require()
     data = data if isinstance(data, (bytes, bytearray)) else bytes(data)
+    if _ext is not None:
+        # the native codec answers the STRICT profile's JSON-compatible
+        # subset directly; anything else (typed keys, byte strings,
+        # tags, indefinite lengths, non-finite floats, non-minimal
+        # heads, integer-width edges) rides the routes below unchanged
+        item = _ext.cbor_load(data if type(data) is bytes else bytes(data))
+        if item is not _DECLINE:
+            return item
     if F.JSON_SERIALIZE_AVAILABLE:
         item = _json_item(data)
         if item is not _FALLBACK:
@@ -276,6 +299,14 @@ def dump(value, *, canonical: bool = True) -> bytes:
     """Encode one Python value as a single CBOR item (canonical by
     default: minimal lengths, definite lengths, bytewise-sorted keys)."""
     _require()
+    if _ext is not None:
+        # the native encoder walks the plain tree directly (minimal
+        # heads, preferred floats, canonical key ordering, the simple
+        # diagnostic words); typed keys, exotic classes, non-finite
+        # floats and the integer-width edges ride the routes below
+        out = _ext.cbor_dump(value, canonical)
+        if out is not _DECLINE:
+            return out
     if F.JSON_SERIALIZE_AVAILABLE and _all_text_keys(value):
         try:
             # the shared stdlib-wire encoder (yeptris-py#249): json.dumps
