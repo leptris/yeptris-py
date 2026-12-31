@@ -751,9 +751,33 @@ def _class_hints(cls) -> dict:
         return hints
 
 
+def _ns_annotations(ns) -> dict:
+    """The class body's annotations, read from the namespace before
+    ``type.__new__`` runs. Python 3.14 makes class annotations lazy
+    (PEP 649): the namespace then carries ``__annotate_func__`` instead
+    of ``__annotations__``. FORWARDREF never raises on names that do
+    not exist yet (only the field names are needed here; types resolve
+    at schema compile)."""
+    ann = ns.get("__annotations__")
+    if ann is not None:
+        return dict(ann)
+    af = ns.get("__annotate_func__")
+    if af is None:
+        return {}
+    try:
+        from annotationlib import Format
+
+        return dict(af(int(Format.FORWARDREF)))
+    except Exception:  # noqa: BLE001 -- 3.13- style annotate callable
+        try:
+            return dict(af(1))
+        except Exception:  # noqa: BLE001
+            return {}
+
+
 class _StructMeta(type):
     def __new__(mcls, name, bases, ns):
-        ann = dict(ns.get("__annotations__", {}) or {})
+        ann = _ns_annotations(ns)
         inherited = []
         defaults = {}
         for base in reversed(bases):

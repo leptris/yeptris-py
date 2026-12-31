@@ -450,6 +450,31 @@ def test_fallback_scalars_and_containers(fallback):
         yjson.decode("1.5", type=int)
 
 
+def test_plain_class_annotations_without_future_import():
+    """A Struct defined in a module WITHOUT `from __future__ import
+    annotations` (the common shape). On Python 3.14+ class annotations
+    are lazy (PEP 649) -- the metaclass must read the namespace's
+    annotate function before type.__new__ consumes it, or every field
+    silently vanishes."""
+    src = (
+        "from yeptris.json import Struct\n"
+        "class Lazy(Struct):\n"
+        "    id: int\n"
+        "    name: str = 'x'\n"
+    )
+    ns = {"__name__": "lazy_fixture"}
+    exec(compile(src, "<lazy>", "exec"), ns)
+    Lazy = ns["Lazy"]
+    assert Lazy.__fields__ == ("id", "name")
+    assert Lazy.__struct_defaults__ == {"name": "x"}
+    inst = Lazy(5)
+    assert not hasattr(inst, "__dict__")
+    v = yjson.decode('{"id": 7}', type=Lazy)
+    assert (v.id, v.name) == (7, "x")
+    with pytest.raises(yjson.ValidationError):
+        yjson.decode('{"id": "no"}', type=Lazy)
+
+
 def test_decoder_caches_the_schema():
     class Point(yjson.Struct):
         x: int
