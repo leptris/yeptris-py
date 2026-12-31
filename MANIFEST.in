@@ -1,1 +1,2 @@
 recursive-include vendor *
+recursive-include ext *.c
