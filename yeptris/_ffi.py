@@ -204,6 +204,14 @@ if not _raw_version:
     )
 _ENGINE_VERSION = _raw_version.decode("ascii", "replace")
 check_engine_version(_ENGINE_VERSION)
+
+
+def engine_version() -> str:
+    """The version string reported by the loaded libyeptris engine
+    (the C library's ``yeptris_version()``)."""
+    return _ENGINE_VERSION
+
+
 _u8p = ctypes.POINTER(ctypes.c_char)
 _p = ctypes.c_void_p
 _sz = ctypes.c_size_t

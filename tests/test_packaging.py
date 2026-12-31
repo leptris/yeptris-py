@@ -2,11 +2,11 @@
 compiled packages carry the engine binary AND its source; source
 packages compile it automatically on install.
 
-The full gate (scripts/audit_artifacts.py) runs in the release
-workflow against every artifact pre-upload; this checks the
-INSTALLED layout when a vendored build is present (wheel installs
-and source installs both vendor; dev checkouts with
-YEPTRIS_LIB_PATH skip).
+The full gate (the shared python_artifacts_gate.py in leptris/.github)
+runs in the shared release workflow against every artifact
+pre-upload; this checks the INSTALLED layout when a vendored build is
+present (wheel installs and source installs both vendor; dev checkouts
+with YEPTRIS_LIB_PATH skip).
 """
 
 import os

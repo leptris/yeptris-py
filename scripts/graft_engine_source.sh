@@ -1,11 +1,11 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Packaging doctrine (#108, leptris-py#158's pattern): compiled
 # packages carry the engine binary AND its source. Grafts the pinned
 # libyeptris build inputs into yeptris/_vendor/ beside the _platform
 # binaries, with the pinned version and the exact rebuild command.
 # Usage: graft_engine_source.sh <libyeptris checkout> (PKG_TAG pins
-# the version the README reports; the release workflow sets it).
-set -euo pipefail
+# the version the README reports; the wheel recipe sets it).
+set -eu
 SRC="${1:?usage: graft_engine_source.sh <libyeptris checkout>}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VENDOR="$ROOT/yeptris/_vendor"
@@ -15,7 +15,7 @@ rm -rf "$VENDOR/engine"
 mkdir -p "$VENDOR/engine"
 cp "$SRC/CMakeLists.txt" "$VENDOR/engine/"
 cp "$SRC"/LICENSE* "$VENDOR/engine/" 2>/dev/null || true
-cp -R "$SRC/cmake" "$VENDOR/engine/cmake"
+[ -d "$SRC/cmake" ] && cp -R "$SRC/cmake" "$VENDOR/engine/cmake"
 cp -R "$SRC/src" "$VENDOR/engine/src"
 find "$VENDOR/engine/src" -name build -type d -exec rm -rf {} + 2>/dev/null || true
 

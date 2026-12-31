@@ -10,16 +10,18 @@ the default install, the extension is the opt-in performance path
 
 WHEEL VENDORING (YEPTRIS_VENDOR=1, what the platform wheels set):
 the extension is built against Py_LIMITED_API 0x03090000 (abi3 — one
-wheel per platform serves CPython 3.9+) and the shared libyeptris is
-COPIED into yeptris/_platform/<version>/ — the location the ctypes
-ladder already searches — with a RELATIVE rpath from the extension
-(@loader_path on macOS, $ORIGIN on Linux; never an absolute build
-path, the platform-gem lesson). auditwheel repair on Linux may
-relocate the lib into yeptris.libs/ — the wheel smoke gate proves
-the final artifact loads either way.
+wheel per platform serves CPython 3.9+, tagged via the bdist_wheel
+py_limited_api option so pip/build frontends produce the abi3 tag) and
+the shared libyeptris is COPIED into yeptris/_platform/<version>/ —
+the location the ctypes ladder already searches — with a RELATIVE rpath
+from the extension (@loader_path on macOS, $ORIGIN on Linux; never an
+absolute build path, the platform-gem lesson). auditwheel repair on
+Linux may relocate the lib into yeptris.libs/ — the wheel smoke gate
+proves the final artifact loads either way.
 """
 
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -45,6 +47,12 @@ def _lib_dirs():
         p = Path(env)
         yield p if p.is_dir() else p.parent
     here = Path(__file__).resolve().parent
+    # the wheel recipe (scripts/ci_engine_build.sh) and the sdist build
+    # (_build_vendored) stage the engine under vendor/libyeptris
+    vendored = here / "vendor" / "libyeptris"
+    yield vendored / "build-uni"
+    yield vendored / "build" / "src"
+    yield vendored / "build" / "bin" / "Release"
     for build in ("build-shared", "build", "build-validate"):
         yield here.parent / "yeptris" / build / "src"
 
@@ -61,10 +69,13 @@ def _implib_dirs(lib_file: Path):
     # the DLL — CMake's VS generator stages it away from the DLL
     # (build/src/Release while the DLL is in build/bin/Release), so
     # search the CMake build dir rather than guessing the offset
-    build_root = next((p for p in lib_file.parents if p.name == "build"), None)
     dirs = [lib_file.parent]
-    if build_root is not None:
-        for cand in sorted(build_root.rglob("yeptris.lib")):
+    roots = [p for p in lib_file.parents if p.name == "build"]
+    roots.append(Path(__file__).resolve().parent / "vendor" / "libyeptris" / "build")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for cand in sorted(root.rglob("yeptris.lib")):
             if cand.parent not in dirs:
                 dirs.append(cand.parent)
     return dirs
@@ -83,7 +94,7 @@ def _build_vendored():
     # (pip fell back to the sdist on an uncovered platform), build
     # the vendored C sources into the package's _platform tree.
     # YEPTRIS_PURE=1 keeps the pure py3-none-any wheel pure (the
-    # release's fallback artifact; the sdist still carries the sources)
+    # fallback artifact; the sdist still carries the sources)
     if os.environ.get("YEPTRIS_PURE", "") == "1":
         return None
     here = Path(__file__).resolve().parent
@@ -93,16 +104,16 @@ def _build_vendored():
     )
     if vendored is None or shutil.which("cmake") is None:
         return None
-    import re
     import subprocess
-    import tempfile
 
     m = re.search(r"^\s*VERSION\s+([0-9.]+)", (vendored / "CMakeLists.txt").read_text(), re.M)
     if m is None:
         return None
     ver = m.group(1)
     out_dir = here / "yeptris" / "_platform" / f"v{ver}"
-    build = Path(tempfile.mkdtemp(prefix="yeptris-lib-build-"))
+    # the build dir sits beside the source so the metadata pass and the
+    # wheel build (pip runs setup.py more than once) share one build
+    build = vendored / "build"
     args = [
         "-DCMAKE_BUILD_TYPE=Release",
         "-DBUILD_TESTING=OFF",
@@ -110,19 +121,27 @@ def _build_vendored():
         "-DYEPTRIS_BUILD_BENCHMARKS=OFF",
         "-DYEPTRIS_BUILD_SHARED=ON",
     ]
-    ok = (
-        subprocess.run(["cmake", "-S", str(vendored), "-B", str(build), *args]).returncode == 0
-        and subprocess.run(["cmake", "--build", str(build), "--config", "Release"]).returncode == 0
-    )
-    if not ok:
+    if not (build / "CMakeCache.txt").is_file():
+        if subprocess.run(["cmake", "-S", str(vendored), "-B", str(build), *args]).returncode != 0:
+            return None
+    if subprocess.run(["cmake", "--build", str(build), "--config", "Release"]).returncode != 0:
         return None
-    lib = next(build.glob("**/libyeptris.so"), None) or next(build.glob("**/libyeptris.dylib"), None)
-    if lib is None:
+    libs = [
+        p.resolve()
+        for p in list(build.glob("**/libyeptris.so*")) + list(build.glob("**/libyeptris*.dylib"))
+        if p.is_file()
+    ]
+    if not libs:
         return None
+    # vendor the SONAME file (libyeptris.so.0 / libyeptris.0.dylib) plus
+    # the plain link name the extension's -lyeptris resolves
+    real = next((p for p in libs if p.name not in ("libyeptris.so", "libyeptris.dylib")), libs[0])
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / lib.name
-    shutil.copy2(lib, dest)
-    shutil.rmtree(build, ignore_errors=True)
+    dest = out_dir / real.name
+    shutil.copy2(real, dest)
+    alias = out_dir / ("libyeptris.dylib" if sys.platform == "darwin" else "libyeptris.so")
+    if alias.name != real.name:
+        shutil.copy2(real, alias)
     return dest
 
 
@@ -140,31 +159,45 @@ def _native_ext(vendor: bool):
         if g.is_dir():
             include_dirs.append(str(g))
 
-    if vendor:
+    here = Path(__file__).resolve().parent
+    platform_root = (here / "yeptris" / "_platform").resolve()
+    vendored_root = (here / "vendor" / "libyeptris").resolve()
+    # a lib inside the package's _platform tree (the sdist install's
+    # _build_vendored) or under vendor/libyeptris (the wheel recipe's
+    # build) is vendored into _platform/<v>/ and reached relatively, so
+    # the installed tree is relocatable
+    dest_root = lib_file.resolve()
+    relocate = vendor or platform_root in dest_root.parents or vendored_root in dest_root.parents
+
+    if relocate:
         c_ver = _c_version(src_root)
-        vdir = Path(__file__).resolve().parent / "yeptris" / "_platform" / f"v{c_ver}"
+        vdir = here / "yeptris" / "_platform" / f"v{c_ver}"
         vdir.mkdir(parents=True, exist_ok=True)
-        # vendor under the REAL soname name (lib_file may be a symlink
-        # to libyeptris.so.0 — the extension's DT_NEEDED is the
-        # soname, and auditwheel checks the wheel tree for it); keep
-        # the plain name too for the ctypes ladder's glob
         real = lib_file.resolve()
-        shutil.copy2(real, vdir / real.name)
-        if real.name != lib_file.name:
-            shutil.copy2(real, vdir / lib_file.name)
-        # the distribution contract: compiled packages carry the C
-        # sources too (a single tarball — package_data's _platform/*/*
-        # glob is two levels deep) for anyone rebuilding against their
-        # own toolchain; the lib stays the zero-toolchain path
-        c_root = src_root.parent
-        srcball = vdir / "libyeptris-src.tar.gz"
-        with tarfile.open(srcball, "w:gz") as tf:
-            for name in ("CMakeLists.txt", "cmake", "src"):
-                tf.add(c_root / name, arcname=f"libyeptris/{name}")
-        # Windows: MSVC names the DLL yeptris.dll; the ctypes ladder
-        # globs libyeptris.* — vendor under both names
+        # vendor under the REAL soname name (DT_NEEDED is the soname,
+        # and auditwheel checks the wheel tree for it) and under the
+        # plain link name; Windows also under libyeptris.dll for the
+        # ctypes ladder's glob
+        aliases = {real.name, lib_file.name}
         if real.name == "yeptris.dll":
-            shutil.copy2(real, vdir / "libyeptris.dll")
+            aliases.add("libyeptris.dll")
+        else:
+            aliases.add("libyeptris.dylib" if sys.platform == "darwin" else "libyeptris.so")
+        for name in sorted(aliases):
+            dest = vdir / name
+            if dest.exists() and dest.resolve() == real:
+                continue
+            shutil.copy2(real, dest)
+        if vendor:
+            # the distribution contract: compiled packages carry the C
+            # sources too (a single tarball — package_data's
+            # _platform/*/* glob is two levels deep) for anyone
+            # rebuilding against their own toolchain
+            c_root = src_root.parent
+            srcball = vdir / "libyeptris-src.tar.gz"
+            with tarfile.open(srcball, "w:gz") as tf:
+                for name in ("CMakeLists.txt", "cmake", "src"):
+                    tf.add(c_root / name, arcname=f"libyeptris/{name}")
         # the interpreter-independence law (the platform-gem lesson):
         # no absolute rpath, no host-python link — the lib sits inside
         # the package and the extension reaches it relatively
@@ -220,6 +253,22 @@ if _platform_root.is_dir():
     _packages.append("yeptris._platform")
     _packages.extend(f"yeptris._platform.{p.name}" for p in _platform_root.iterdir() if p.is_dir())
 
+
+def _limited_api() -> str:
+    # the abi3 wheel tag is the SSOT floor (pyproject requires-python,
+    # == leptris-runtime.toml [python].floor): cp39-abi3-<platform>.
+    # Set as a bdist_wheel option so pip/build frontends (cibuildwheel)
+    # tag the wheel abi3, not only `setup.py bdist_wheel --py-limited-api`
+    try:
+        text = (Path(__file__).resolve().parent / "pyproject.toml").read_text()
+        m = re.search(r'^requires-python\s*=\s*">=(\d+)\.(\d+)"', text, re.M)
+        if m:
+            return f"cp{m.group(1)}{m.group(2)}"
+    except OSError:
+        pass
+    return "cp39"
+
+
 setup(
     packages=_packages,
     ext_modules=[ext] if ext is not None else [],
@@ -227,4 +276,5 @@ setup(
     # does not repair (Windows: nothing else pulls the DLL in — the
     # ctypes ladder globs these paths)
     package_data={"yeptris._platform": ["*/*", "*"]},
+    options={"bdist_wheel": {"py_limited_api": _limited_api()}},
 )
