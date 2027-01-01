@@ -451,28 +451,41 @@ def test_fallback_scalars_and_containers(fallback):
 
 
 def test_plain_class_annotations_without_future_import():
-    """A Struct defined in a module WITHOUT `from __future__ import
-    annotations` (the common shape). On Python 3.14+ class annotations
-    are lazy (PEP 649) -- the metaclass must read the namespace's
-    annotate function before type.__new__ consumes it, or every field
-    silently vanishes."""
+    """A Struct compiled from source with no `from __future__ import
+    annotations`, exec'd into an ad-hoc namespace (never in sys.modules).
+
+    Two compiler modes, two resolver paths:
+      * dont_inherit=False: this module's future flag leaks into the
+        compiled class, so 3.9-3.13 hand the metaclass string annotations
+        and typing.get_type_hints raises KeyError (3.9 looks __module__
+        up in sys.modules by name) -- the resolver must evaluate the
+        strings itself.
+      * dont_inherit=True: on 3.14 annotations are lazy regardless
+        (PEP 649): the metaclass sees __annotate_func__, not
+        __annotations__, and must read the field names before
+        type.__new__ consumes it.
+    """
     src = (
         "from yeptris.json import Struct\n"
         "class Lazy(Struct):\n"
         "    id: int\n"
         "    name: str = 'x'\n"
+        "    tags: list[str] = None\n"
     )
-    ns = {"__name__": "lazy_fixture"}
-    exec(compile(src, "<lazy>", "exec"), ns)
-    Lazy = ns["Lazy"]
-    assert Lazy.__fields__ == ("id", "name")
-    assert Lazy.__struct_defaults__ == {"name": "x"}
-    inst = Lazy(5)
-    assert not hasattr(inst, "__dict__")
-    v = yjson.decode('{"id": 7}', type=Lazy)
-    assert (v.id, v.name) == (7, "x")
-    with pytest.raises(yjson.ValidationError):
-        yjson.decode('{"id": "no"}', type=Lazy)
+    for dont_inherit in (False, True):
+        ns = {"__name__": "lazy_fixture"}
+        exec(compile(src, "<lazy>", "exec", dont_inherit=dont_inherit), ns)
+        Lazy = ns["Lazy"]
+        assert Lazy.__fields__ == ("id", "name", "tags")
+        assert Lazy.__struct_defaults__ == {"name": "x", "tags": None}
+        inst = Lazy(5)
+        assert not hasattr(inst, "__dict__")
+        v = yjson.decode('{"id": 7}', type=Lazy)
+        assert (v.id, v.name, v.tags) == (7, "x", None)
+        v2 = yjson.decode('{"id": 8, "tags": ["a", "b"]}', type=Lazy)
+        assert (v2.id, v2.name, v2.tags) == (8, "x", ["a", "b"])
+        with pytest.raises(yjson.ValidationError):
+            yjson.decode('{"id": "no"}', type=Lazy)
 
 
 def test_decoder_caches_the_schema():

@@ -739,16 +739,88 @@ class ValidationError(ValueError):
 _UNSET = object()
 
 
+def _module_globals(cls) -> dict:
+    """The defining module's namespace + builtins (an empty mapping with
+    builtins when the module is not in sys.modules — an exec'd class or
+    one built by a factory)."""
+    mod = sys.modules.get(getattr(cls, "__module__", "") or "")
+    ns = dict(getattr(mod, "__dict__", {}) or {})
+    if "__builtins__" not in ns:
+        ns["__builtins__"] = __builtins__
+    return ns
+
+
+def _resolve_forward(tp, ns):
+    """Resolve a ForwardRef left inside a container (``Optional["Pref"]``
+    evaluated while its module was missing) and rebuild the container."""
+    if isinstance(tp, _typing.ForwardRef):
+        try:
+            return eval(tp.__forward_arg__, ns, ns)  # noqa: S307 -- annotation text
+        except Exception:  # noqa: BLE001
+            return tp
+    origin = _typing.get_origin(tp)
+    args = _typing.get_args(tp)
+    if origin is None or not args:
+        return tp
+    new = tuple(_resolve_forward(a, ns) for a in args)
+    if new == args:
+        return tp
+    if origin is list:
+        return list[new[0]]
+    if origin is dict:
+        return dict[new[0], new[1]] if len(new) == 2 else dict
+    if origin in _UNION_ORIGINS:
+        try:
+            return _typing.Union[new]
+        except Exception:  # noqa: BLE001
+            return tp
+    return tp
+
+
+def _eval_annotation(tp, base):
+    """One annotation value, with string forms evaluated in the defining
+    class's module globals + builtins and the class's own namespace."""
+    if not isinstance(tp, str):
+        return tp
+    ns = _module_globals(base)
+    ns.update(vars(base))
+    try:
+        return _resolve_forward(eval(tp, ns, ns), ns)  # noqa: S307 -- annotation text
+    except Exception:  # noqa: BLE001 -- a forward ref not resolvable here
+        return tp
+
+
 def _class_hints(cls) -> dict:
-    """Resolved field annotations of a Struct class (get_type_hints merges
-    bases; a local-scope forward ref falls back to the raw annotations)."""
+    """Resolved field annotations of a Struct class.
+
+    typing.get_type_hints merges bases and evaluates string annotations
+    (`from __future__ import annotations`, PEP 649). It raises when the
+    defining module is not in sys.modules (Python 3.9 looks
+    cls.__module__ up by name — an exec'd class or a factory-built one)
+    or when a forward ref is local-scope; the fallbacks evaluate the
+    strings against the defining class's module globals + builtins.
+    """
     try:
         return _typing.get_type_hints(cls)
-    except Exception:  # noqa: BLE001 -- unresolved forward refs
-        hints = {}
-        for base in reversed(cls.__mro__):
-            hints.update(getattr(base, "__annotations__", {}) or {})
-        return hints
+    except Exception:  # noqa: BLE001 -- missing module / local forward ref
+        pass
+    try:
+        return _typing.get_type_hints(
+            cls, globalns=_module_globals(cls), localns=dict(vars(cls))
+        )
+    except Exception:  # noqa: BLE001 -- a base class from another module
+        pass
+    hints = {}
+    for base in reversed(cls.__mro__):
+        ann = getattr(base, "__annotations__", None) or {}
+        if not isinstance(ann, dict):
+            try:
+                ann = dict(ann)
+            except Exception:  # noqa: BLE001
+                ann = {}
+        for f, tp in ann.items():
+            hints[f] = _eval_annotation(tp, base)
+    return hints
 
 
 def _ns_annotations(ns) -> dict:
