@@ -611,11 +611,13 @@ static YEP_INLINE int jp_vec_push(PyObject*** vecp, PyObject** stack, size_t* le
     if (*len == *cap) {
         size_t ncap = *cap * 2;
         PyObject** nv;
+        /* GC: scanned-holder — the vector owns strong references (refcount-pinned) */
         if (*vecp == stack) {
             nv = (PyObject**)malloc(ncap * sizeof(PyObject*));
             if (nv == NULL) { PyErr_NoMemory(); return -1; }
             memcpy(nv, stack, *len * sizeof(PyObject*));
         } else {
+            /* GC: scanned-holder — the vector owns strong references (refcount-pinned) */
             nv = (PyObject**)realloc(*vecp, ncap * sizeof(PyObject*));
             if (nv == NULL) { PyErr_NoMemory(); return -1; }
         }
@@ -1229,11 +1231,13 @@ static sk_node* sk_compile(PyObject* desc) {
         Py_ssize_t nf = PyTuple_Size(fields);
         size_t nf1 = nf > 0 ? (size_t)nf : 1;
         s->nfields = (int)nf;
+        /* GC: scanned-holder — Py_VISIT'ed by the Schema type's tp_traverse (Py_CLEAR on clear) */
         s->fnames = (PyObject**)calloc(nf1, sizeof(PyObject*));
         s->fbytes = (char**)calloc(nf1, sizeof(char*));
         s->flens = (size_t*)calloc(nf1, sizeof(size_t));
         s->fhashes = (uint64_t*)calloc(nf1, sizeof(uint64_t));
         s->ftypes = (sk_node**)calloc(nf1, sizeof(sk_node*));
+        /* GC: scanned-holder — Py_VISIT'ed by the Schema type's tp_traverse (Py_CLEAR on clear) */
         s->fdefaults = (PyObject**)calloc(nf1, sizeof(PyObject*));
         s->fsets = (PyObject**)calloc(nf1, sizeof(PyObject*));
         s->fset_fn = (descrsetfunc*)calloc(nf1, sizeof(descrsetfunc));
@@ -1478,11 +1482,13 @@ static PyObject* tk_list(jp* j, const sk_node* s) {
         if (len == cap) {
             size_t ncap = cap * 2;
             PyObject** nv;
+            /* GC: scanned-holder — the vector owns strong references (refcount-pinned) */
             if (vec == items) {
                 nv = (PyObject**)malloc(ncap * sizeof(PyObject*));
                 if (nv == NULL) { Py_DECREF(v); PyErr_NoMemory(); goto fail_mem; }
                 memcpy(nv, items, len * sizeof(PyObject*));
             } else {
+                /* GC: scanned-holder — the vector owns strong references (refcount-pinned) */
                 nv = (PyObject**)realloc(vec, ncap * sizeof(PyObject*));
                 if (nv == NULL) { Py_DECREF(v); PyErr_NoMemory(); goto fail_mem; }
             }
@@ -2880,6 +2886,7 @@ static int cb_emit_map_canon(cbuf* b, PyObject* d, Py_ssize_t n, int depth) {
     kb.len = 0;
     kb.cap = sizeof(kb.stack);
     cb_pair stk[32];
+    /* GC: scanned-holder — borrowed members of the live caller-held dict (reachable through it) */
     cb_pair* pairs = n <= 32 ? stk : (cb_pair*)malloc((size_t)n * sizeof(*pairs));
     if (pairs == NULL) {
         free(kb.heap);
