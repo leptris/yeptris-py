@@ -10,8 +10,12 @@
 # the build: scripts/ci_engine_build.sh fetches the SSOT engine source,
 # builds the shared library and grafts the sources; setup.py then
 # vendors the library into yeptris/_platform/<v>/ and compiles the
-# abi3 extension against it (YEPTRIS_VENDOR=1, bdist_wheel py_limited_api
-# from the SSOT floor).
+# cell's allele against it (YEPTRIS_VENDOR=1). CELL_ABI (abi3 for the
+# baseline cells, versioned for the SSOT versioned_minors cells) and the
+# plan's LEPTRIS_WHEEL_ABI=abi3|versioned CIBW_ENVIRONMENT entry pick
+# the allele in setup.py: the abi3 baseline carries py_limited_api from
+# the SSOT floor, the versioned cells build yeptris._native_fast only
+# and tag cpXY-cpXY.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -z "${PACKAGE_VERSION:-}" ]; then

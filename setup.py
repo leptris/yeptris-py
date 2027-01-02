@@ -21,6 +21,14 @@ wheels) and, in a non-vendor dev build, also the versioned twin so CI
 and local trees exercise both; "versioned" builds the twin only.
 YEPTRIS_ABI3=1 / YEPTRIS_VERSIONED=1 narrow a build by hand.
 
+VERSIONED WHEELS ALONGSIDE ABI3 (leptris/.github#48): the SSOT's
+versioned_minors adds <platform>-versioned wheel cells to the shared
+release train; the workflow exports LEPTRIS_WHEEL_ABI=versioned into
+those cells' CIBW_ENVIRONMENT (abi3 for the baseline cells), and the
+build plan below emits the versioned-only allele for them — a
+cpXY-cpXY wheel carrying yeptris._native_fast with no py_limited_api
+tag, beside the cp39-abi3 baseline wheels.
+
 WHEEL VENDORING (YEPTRIS_VENDOR=1, what the platform wheels set):
 the extension is built against Py_LIMITED_API 0x03090000 (abi3 — one
 wheel per platform serves CPython 3.9+, tagged via the bdist_wheel
@@ -195,9 +203,13 @@ def _build_plan(vendor: bool):
 
     GIL builds: vendor (release wheels) follows the SSOT abi policy —
     "abi3" is the limited-API baseline only, "versioned" the per-version
-    twin only (a cpXY-cpXY wheel).  Dev builds under the abi3 policy also
-    build the per-version twin, so CI and local trees exercise both
-    lanes; YEPTRIS_ABI3=1 / YEPTRIS_VERSIONED=1 override.
+    twin only (a cpXY-cpXY wheel). The shared release workflow's
+    per-cell LEPTRIS_WHEEL_ABI (from the SSOT's versioned_minors extra
+    cells, leptris/.github#48) selects the cell's allele directly:
+    "versioned" builds the twin only, "abi3" the limited baseline only.
+    Dev builds under the abi3 policy also build the per-version twin, so
+    CI and local trees exercise both lanes; YEPTRIS_ABI3=1 /
+    YEPTRIS_VERSIONED=1 override by hand.
     """
     if _free_threaded():
         return ("versioned",)
@@ -205,6 +217,11 @@ def _build_plan(vendor: bool):
         return ("abi3",)
     if os.environ.get("YEPTRIS_VERSIONED", "") == "1":
         return ("versioned",)
+    wheel_abi = os.environ.get("LEPTRIS_WHEEL_ABI", "")
+    if wheel_abi == "versioned":
+        return ("versioned",)
+    if wheel_abi == "abi3":
+        return ("abi3",)
     if _runtime_abi() == "versioned":
         return ("versioned",)
     return ("abi3",) if vendor else ("abi3", "versioned")
