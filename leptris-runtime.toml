@@ -12,6 +12,10 @@ runtime = "python"
 [python]
 floor = "3.9"                      # == pyproject.toml requires-python (>=3.9)
 abi = "abi3"                       # cp39-abi3: one wheel per platform
+# + per-version non-limited-API wheels alongside abi3 (leptris/.github#48):
+# the shared wheel matrix adds <platform>-versioned cells building the
+# _native_fast allele for each minor below (LEPTRIS_WHEEL_ABI=versioned)
+versioned_minors = ["3.12", "3.13", "3.14"]
 free_threaded = "3.14"
 platforms = [
   "manylinux2014_x86_64", "manylinux2014_aarch64", "manylinux2014_i686",
